@@ -2,6 +2,7 @@ import React, { FC, useEffect, useRef, useState } from 'react';
 import { toast } from 'react-toastify';
 
 import useBlocksAPI from '@/components/blocks/useBlocksAPI';
+import { COLS } from '@/utils/constant';
 import {
   createDefaultEventConfig,
   DirectoryHandleWithPermissions,
@@ -9,7 +10,10 @@ import {
   PinnedIntroAsset,
   saveEvent,
   slugifyEventName,
+  StandbyMode,
 } from '@/utils/eventDb';
+import { holoplayClient } from '@/utils/holoplay';
+import { buildLogoSplashQuilt } from '@/utils/quiltBuilder';
 
 export interface EventSetupFormProps {
   initialEvent?: EventConfig;
@@ -68,6 +72,29 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
   );
   const [spotlightDurationSec, setSpotlightDurationSec] = useState<number>(
     initialEvent?.spotlightDurationSec ?? 15
+  );
+
+  // Standby & 3D logo branding
+  const [standbyMode, setStandbyMode] = useState<StandbyMode>(
+    initialEvent?.standbyMode ?? 'logo'
+  );
+  const [logoDataUrl, setLogoDataUrl] = useState<string | undefined>(
+    initialEvent?.logoDataUrl
+  );
+  const [logoFileName, setLogoFileName] = useState<string | undefined>(
+    initialEvent?.logoFileName
+  );
+  const [logoGlassesPopPx, setLogoGlassesPopPx] = useState<number>(
+    initialEvent?.logoGlassesPopPx ?? 22
+  );
+  const [logoDarkBackground, setLogoDarkBackground] = useState<boolean>(
+    initialEvent?.logoDarkBackground ?? true
+  );
+  const [includeLogoInLoop, setIncludeLogoInLoop] = useState<boolean>(
+    initialEvent?.includeLogoInLoop ?? false
+  );
+  const [logoLoopEveryN, setLogoLoopEveryN] = useState<number>(
+    initialEvent?.logoLoopEveryN ?? 4
   );
 
   // Pinned intro assets (banner + legacy Kinect quilts inside event folder)
@@ -180,6 +207,42 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
     }
   };
 
+  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setLogoDataUrl(reader.result);
+        setLogoFileName(file.name);
+        toast.success(`Loaded 3D logo mark: ${file.name}`);
+      }
+    };
+    reader.onerror = () => {
+      toast.error('Failed to read logo image.');
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleTestLogoOnDisplay = async () => {
+    try {
+      const viewCount = initialEvent?.targetFrameCount || COLS * 6;
+      const quilt = await buildLogoSplashQuilt(logoDataUrl, {
+        viewCount,
+        aspectRatio,
+        glassesPopPx: logoGlassesPopPx,
+        darkBackground: logoDarkBackground,
+        subtitle: name.trim() || undefined,
+      });
+      await holoplayClient.showQuiltImage(quilt, viewCount, { silent: true });
+      toast.success('Pushed 3D logo Quilt to 16" display');
+    } catch {
+      toast.error('Could not render 3D logo Quilt.');
+    }
+  };
+
   const handleAddPinnedIntro = () => {
     if (!newIntroFileName.trim()) {
       toast.warn('Enter the Quilt filename located inside your event folder.');
@@ -232,6 +295,13 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         convergenceOffset,
         idleLoopIntervalSec,
         spotlightDurationSec,
+        standbyMode,
+        logoDataUrl,
+        logoFileName,
+        logoGlassesPopPx,
+        logoDarkBackground,
+        includeLogoInLoop,
+        logoLoopEveryN,
         pinnedIntroAssets,
       };
 
@@ -538,10 +608,139 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         </div>
       </div>
 
-      {/* Section 4: Pinned Intro Loop Quilts (Event Banner + Legacy Kinect Clips) */}
+      {/* Section 4: Standby Screen & 3D Logo Branding */}
+      <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="m-0 text-base font-bold">4. Standby Screen &amp; 3D Logo Branding</h3>
+            <p className="text-xs opacity-75 m-0">
+              Shown when the booth is paused, empty, or in manual standby—or inserted into the idle loop.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-xs btn-info btn-outline"
+            onClick={handleTestLogoOnDisplay}
+          >
+            Test 3D Logo on 16&quot;
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+          <div className="form-control">
+            <label className="label font-semibold text-xs">Standby Display Behavior</label>
+            <select
+              className="select select-bordered select-sm w-full"
+              value={standbyMode}
+              onChange={(e) => setStandbyMode(e.target.value as StandbyMode)}
+            >
+              <option value="logo">3D Branded Logo Quilt (with Z-pop 3D glasses)</option>
+              <option value="black">Pure Black Screen (#000000)</option>
+            </select>
+          </div>
+
+          <div className="form-control">
+            <label className="label font-semibold text-xs">
+              2D Logo PNG (Red/Blue 3D Glasses Auto-Pop)
+            </label>
+            <div className="flex items-center gap-2">
+              <label className="btn btn-sm btn-outline btn-primary cursor-pointer">
+                {logoDataUrl ? 'Replace Logo PNG' : 'Upload Logo PNG'}
+                <input
+                  type="file"
+                  accept="image/png,image/webp,image/jpeg"
+                  className="hidden"
+                  onChange={handleLogoUpload}
+                />
+              </label>
+              {logoDataUrl && (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost text-error"
+                  onClick={() => {
+                    setLogoDataUrl(undefined);
+                    setLogoFileName(undefined);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+              <span className="text-xs font-mono truncate opacity-75">
+                {logoFileName || 'Using built-in Phila3D fallback mark'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {logoDataUrl && (
+          <div className="flex items-center gap-3 p-2.5 bg-black rounded-lg border border-base-300">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={logoDataUrl}
+              alt="Uploaded 3D logo mark"
+              className="h-14 w-auto object-contain rounded bg-white/5 p-1"
+            />
+            <span className="text-xs text-slate-300">
+              Red &amp; blue pixels are color-keyed forward into Z-space while the portrait/ring stays anchored at z = 0.
+            </span>
+          </div>
+        )}
+
+        <div className="p-3 bg-base-100 rounded-lg border border-base-300 flex flex-col gap-3">
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-semibold w-40">3D Glasses Z-Pop (px)</span>
+            <input
+              type="range"
+              className="range range-xs range-primary flex-1"
+              min="0"
+              max="48"
+              step="1"
+              value={logoGlassesPopPx}
+              onChange={(e) => setLogoGlassesPopPx(parseInt(e.target.value, 10))}
+            />
+            <span className="font-mono text-xs w-14 text-right">{logoGlassesPopPx}px</span>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
+            <label className="cursor-pointer flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-xs checkbox-primary"
+                checked={logoDarkBackground}
+                onChange={(e) => setLogoDarkBackground(e.target.checked)}
+              />
+              <span>Dark Background Mode (White bg → #000000, dark ink → silver/white)</span>
+            </label>
+
+            <div className="flex items-center gap-2">
+              <label className="cursor-pointer flex items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  className="checkbox checkbox-xs checkbox-primary"
+                  checked={includeLogoInLoop}
+                  onChange={(e) => setIncludeLogoInLoop(e.target.checked)}
+                />
+                <span>Insert 3D Logo in Idle Loop every</span>
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="50"
+                disabled={!includeLogoInLoop}
+                className="input input-bordered input-xs w-16 font-mono text-center"
+                value={logoLoopEveryN}
+                onChange={(e) => setLogoLoopEveryN(Math.max(1, parseInt(e.target.value, 10) || 4))}
+              />
+              <span>captures</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Section 5: Pinned Intro Loop Quilts (Event Banner + Legacy Kinect Clips) */}
       <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-3">
         <h3 className="m-0 text-base font-bold">
-          4. Pinned Intro Loop Quilts (Banner &amp; Legacy Kinect)
+          5. Pinned Intro Loop Quilts (Banner &amp; Legacy Kinect)
         </h3>
         <p className="text-xs opacity-75 m-0">
           Reference pre-rendered Quilt PNGs inside your linked archive folder to keep them pinned at the start of the 16&quot; display rotation.
