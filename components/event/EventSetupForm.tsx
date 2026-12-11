@@ -1,0 +1,617 @@
+import React, { FC, useEffect, useRef, useState } from 'react';
+import { toast } from 'react-toastify';
+
+import useBlocksAPI from '@/components/blocks/useBlocksAPI';
+import {
+  createDefaultEventConfig,
+  DirectoryHandleWithPermissions,
+  EventConfig,
+  PinnedIntroAsset,
+  saveEvent,
+  slugifyEventName,
+} from '@/utils/eventDb';
+
+export interface EventSetupFormProps {
+  initialEvent?: EventConfig;
+  onSaved: (saved: EventConfig) => void;
+  onCancel?: () => void;
+}
+
+export const EventSetupForm: FC<EventSetupFormProps> = ({
+  initialEvent,
+  onSaved,
+  onCancel,
+}) => {
+  const { loggedIn } = useBlocksAPI();
+
+  const [name, setName] = useState(initialEvent?.name || '');
+  const [slug, setSlug] = useState(initialEvent?.slug || '');
+  const [slugTouched, setSlugTouched] = useState(Boolean(initialEvent?.slug));
+
+  const [dirHandle, setDirHandle] = useState<DirectoryHandleWithPermissions | undefined>(
+    initialEvent?.dirHandle
+  );
+  const [dirName, setDirName] = useState(initialEvent?.dirName || '');
+
+  const [blocksPlaylistId, setBlocksPlaylistId] = useState(
+    initialEvent?.blocksPlaylistId || ''
+  );
+
+  // Camera & framing
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [cameraDeviceId, setCameraDeviceId] = useState(initialEvent?.cameraDeviceId || '');
+  const [streamInfo, setStreamInfo] = useState('');
+  const [showSafeGuide916, setShowSafeGuide916] = useState(true);
+  const [aspectRatio, setAspectRatio] = useState<number>(initialEvent?.aspectRatio || 16 / 9);
+  const [reverseViewOrder, setReverseViewOrder] = useState<boolean>(
+    initialEvent?.reverseViewOrder ?? false
+  );
+
+  // Hybrid automation presets (booleans + numeric offsets)
+  const [autoTrim, setAutoTrim] = useState<boolean>(initialEvent?.autoTrim ?? true);
+  const [passDurationSec, setPassDurationSec] = useState<number>(
+    initialEvent?.passDurationSec ?? 3.0
+  );
+  const [trimStartSec, setTrimStartSec] = useState<number>(initialEvent?.trimStartSec ?? 0.3);
+  const [trimEndSec, setTrimEndSec] = useState<number>(initialEvent?.trimEndSec ?? 0.3);
+
+  const [lockConvergence, setLockConvergence] = useState<boolean>(
+    initialEvent?.lockConvergence ?? true
+  );
+  const [convergenceOffset, setConvergenceOffset] = useState<number>(
+    initialEvent?.convergenceOffset ?? 0
+  );
+
+  // Loop & spotlight timing
+  const [idleLoopIntervalSec, setIdleLoopIntervalSec] = useState<number>(
+    initialEvent?.idleLoopIntervalSec ?? 10
+  );
+  const [spotlightDurationSec, setSpotlightDurationSec] = useState<number>(
+    initialEvent?.spotlightDurationSec ?? 15
+  );
+
+  // Pinned intro assets (banner + legacy Kinect quilts inside event folder)
+  const [pinnedIntroAssets, setPinnedIntroAssets] = useState<PinnedIntroAsset[]>(
+    initialEvent?.pinnedIntroAssets || []
+  );
+  const [newIntroLabel, setNewIntroLabel] = useState('');
+  const [newIntroFileName, setNewIntroFileName] = useState('');
+  const [newIntroViews, setNewIntroViews] = useState(48);
+
+  const [saving, setSaving] = useState(false);
+  const previewVideoRef = useRef<HTMLVideoElement>(null);
+
+  // Auto-derive slug from Event Name until manually edited
+  useEffect(() => {
+    if (!slugTouched) {
+      setSlug(slugifyEventName(name));
+    }
+  }, [name, slugTouched]);
+
+  // Enumerate cameras on mount
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        if (!navigator.mediaDevices?.enumerateDevices) return;
+        // Request minimal permission if labels are blank
+        const initialList = await navigator.mediaDevices.enumerateDevices();
+        if (initialList.some((d) => d.kind === 'videoinput' && !d.label)) {
+          const temp = await navigator.mediaDevices.getUserMedia({ video: true });
+          temp.getTracks().forEach((t) => t.stop());
+        }
+        const list = await navigator.mediaDevices.enumerateDevices();
+        const cams = list.filter((d) => d.kind === 'videoinput');
+        if (!active) return;
+        setDevices(cams);
+        if (!cameraDeviceId && cams.length > 0) {
+          const pocket3 = cams.find((d) => /osmo|pocket|dji/i.test(d.label)) || cams[0];
+          setCameraDeviceId(pocket3.deviceId);
+        }
+      } catch {
+        // User can still configure event before plugging camera in
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Live 4K30 camera preview stream
+  useEffect(() => {
+    let stream: MediaStream | null = null;
+    let cancelled = false;
+
+    (async () => {
+      if (!cameraDeviceId || !navigator.mediaDevices?.getUserMedia) return;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            deviceId: { exact: cameraDeviceId },
+            width: { ideal: 3840 },
+            height: { ideal: 2160 },
+            frameRate: { ideal: 30 },
+          },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const track = stream.getVideoTracks()[0];
+        const settings = track.getSettings();
+        setStreamInfo(`${settings.width || '?'}×${settings.height || '?'} @ ${settings.frameRate || '?'}fps`);
+        if (previewVideoRef.current) {
+          previewVideoRef.current.srcObject = stream;
+          await previewVideoRef.current.play().catch(() => {});
+        }
+      } catch {
+        setStreamInfo('Camera offline / unavailable');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, [cameraDeviceId]);
+
+  const handlePickDirectory = async () => {
+    try {
+      const picker = (window as unknown as {
+        showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<DirectoryHandleWithPermissions>;
+      }).showDirectoryPicker;
+
+      if (!picker) {
+        toast.error('Your browser does not support File System Access API. Use Chrome or Edge.');
+        return;
+      }
+
+      const handle = await picker({ mode: 'readwrite' });
+      setDirHandle(handle);
+      setDirName(handle.name);
+      toast.success(`Archive folder linked: ${handle.name}`);
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        toast.error('Could not open folder picker.');
+      }
+    }
+  };
+
+  const handleAddPinnedIntro = () => {
+    if (!newIntroFileName.trim()) {
+      toast.warn('Enter the Quilt filename located inside your event folder.');
+      return;
+    }
+    const item: PinnedIntroAsset = {
+      id: `intro_${Date.now()}`,
+      label: newIntroLabel.trim() || newIntroFileName.trim(),
+      fileName: newIntroFileName.trim(),
+      viewCount: newIntroViews || 48,
+      aspectRatio,
+    };
+    setPinnedIntroAssets((prev) => [...prev, item]);
+    setNewIntroLabel('');
+    setNewIntroFileName('');
+  };
+
+  const handleRemovePinnedIntro = (id: string) => {
+    setPinnedIntroAssets((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      toast.warn('Please enter an Event Name.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const base = initialEvent
+        ? { ...initialEvent }
+        : createDefaultEventConfig({ name: name.trim() });
+
+      const config: EventConfig = {
+        ...base,
+        name: name.trim(),
+        slug: slugifyEventName(slug || name),
+        dirHandle,
+        dirName,
+        blocksPlaylistId: blocksPlaylistId.trim() || undefined,
+        cameraDeviceId: cameraDeviceId || undefined,
+        aspectRatio,
+        reverseViewOrder,
+        autoTrim,
+        passDurationSec,
+        trimStartSec,
+        trimEndSec,
+        lockConvergence,
+        convergenceOffset,
+        idleLoopIntervalSec,
+        spotlightDurationSec,
+        pinnedIntroAssets,
+      };
+
+      const saved = await saveEvent(config);
+      toast.success(`Saved event "${saved.name}"`);
+      onSaved(saved);
+    } catch (err) {
+      console.error('Failed to save event:', err);
+      toast.error('Failed to save event to IndexedDB.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="w-full max-w-4xl flex flex-col gap-6 pb-10">
+      <div className="flex items-center justify-between">
+        <h2 className="m-0">{initialEvent ? `Edit Event: ${initialEvent.name}` : 'New Booth Event'}</h2>
+        {onCancel && (
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onCancel}>
+            ← Back to My Events
+          </button>
+        )}
+      </div>
+
+      {/* Section 1: Event Identity & Local Archive Folder */}
+      <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-4">
+        <h3 className="m-0 text-base font-bold">1. Event Identity & Local Archive</h3>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="form-control">
+            <label className="label font-semibold text-xs">Event Name</label>
+            <input
+              type="text"
+              placeholder="26th Annual NonDenominational Party"
+              className="input input-bordered w-full"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="form-control">
+            <label className="label font-semibold text-xs">File Prefix / Slug</label>
+            <input
+              type="text"
+              placeholder="nondenom26"
+              className="input input-bordered w-full font-mono text-sm"
+              value={slug}
+              onChange={(e) => {
+                setSlugTouched(true);
+                setSlug(e.target.value);
+              }}
+            />
+            <span className="text-[11px] opacity-70 mt-1 font-mono">
+              Saves as: {slug || 'event'}_001_raw.mp4 &amp; {slug || 'event'}_001_quilt.png
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+          <div className="form-control">
+            <label className="label font-semibold text-xs">
+              Local Archive Folder (Raw Video + Quilt PNGs)
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-outline btn-primary btn-sm"
+                onClick={handlePickDirectory}
+              >
+                📁 {dirName ? 'Change Folder' : 'Choose Save Folder'}
+              </button>
+              <span className="text-xs font-mono truncate opacity-80">
+                {dirName ? `Selected: ${dirName}` : 'No folder selected yet'}
+              </span>
+            </div>
+          </div>
+
+          <div className="form-control">
+            <label className="label font-semibold text-xs">
+              Looking Glass Blocks Playlist ID (Optional)
+              {!loggedIn && (
+                <span className="badge badge-warning badge-xs ml-2">Log in to Blocks to sync</span>
+              )}
+            </label>
+            <input
+              type="text"
+              placeholder="Paste target Blocks Playlist ID"
+              className="input input-bordered input-sm w-full font-mono"
+              value={blocksPlaylistId}
+              onChange={(e) => setBlocksPlaylistId(e.target.value)}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Section 2: Camera Source & Live Framing Preview */}
+      <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="m-0 text-base font-bold">2. Camera Source &amp; Framing Reticle</h3>
+          {streamInfo && <span className="badge badge-info font-mono text-xs">{streamInfo}</span>}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="form-control md:col-span-2">
+            <label className="label font-semibold text-xs">Webcam Input (DJI Osmo Pocket 3)</label>
+            <select
+              className="select select-bordered select-sm w-full"
+              value={cameraDeviceId}
+              onChange={(e) => setCameraDeviceId(e.target.value)}
+            >
+              <option value="">Select camera...</option>
+              {devices.map((d, idx) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label || `Camera ${idx + 1}`}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-control">
+            <label className="label font-semibold text-xs">Target Display Aspect</label>
+            <select
+              className="select select-bordered select-sm w-full"
+              value={aspectRatio}
+              onChange={(e) => setAspectRatio(parseFloat(e.target.value))}
+            >
+              <option value={16 / 9}>16:9 Landscape (16&quot; Display)</option>
+              <option value={9 / 16}>9:16 Portrait (Looking Glass Go)</option>
+              <option value={3 / 4}>3:4 Portrait (Looking Glass Portrait)</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Live Video Preview with 16:9 + 9:16 Center-Safe Guide */}
+        <div className="relative w-full max-w-2xl mx-auto aspect-video bg-black rounded-lg overflow-hidden border border-base-300">
+          <video
+            ref={previewVideoRef}
+            muted
+            playsInline
+            className="w-full h-full object-contain"
+          />
+
+          {/* 9:16 Center-Safe Guide Overlay */}
+          {showSafeGuide916 && Math.abs(aspectRatio - 16 / 9) < 0.01 && (
+            <div
+              className="absolute inset-y-0 left-1/2 -translate-x-1/2 border-2 border-dashed border-amber-400/75 pointer-events-none flex items-end justify-center pb-2"
+              style={{ width: '31.64%' }}
+            >
+              <span className="bg-black/70 text-amber-300 text-[10px] font-mono px-1.5 py-0.5 rounded">
+                9:16 Go Safe Zone
+              </span>
+            </div>
+          )}
+
+          {/* Edge buffer indicator (10% rail travel margin) */}
+          <div className="absolute inset-y-4 inset-x-[10%] border border-sky-400/40 pointer-events-none" />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-6 text-xs">
+          <label className="cursor-pointer flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              className="checkbox checkbox-xs checkbox-primary"
+              checked={showSafeGuide916}
+              onChange={(e) => setShowSafeGuide916(e.target.checked)}
+            />
+            <span>Show 9:16 Center-Safe Guide (for solo/duo Go reuse)</span>
+          </label>
+
+          <label className="cursor-pointer flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              className="checkbox checkbox-xs checkbox-primary"
+              checked={reverseViewOrder}
+              onChange={(e) => setReverseViewOrder(e.target.checked)}
+            />
+            <span>Reverse View Order (Right-to-Left Rail Pass)</span>
+          </label>
+        </div>
+      </div>
+
+      {/* Section 3: Hybrid Automation & Timing Presets */}
+      <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-4">
+        <h3 className="m-0 text-base font-bold">3. Rail Timing, Convergence &amp; Display Loop</h3>
+
+        {/* Auto-Trim Boolean + Offsets */}
+        <div className="p-3 bg-base-100 rounded-lg border border-base-300 flex flex-col gap-3">
+          <label className="cursor-pointer flex items-center justify-between">
+            <span className="font-semibold text-sm">
+              Auto-Trim Rail Pass (Skip acceleration &amp; end-stop bumps)
+            </span>
+            <input
+              type="checkbox"
+              className="toggle toggle-primary toggle-sm"
+              checked={autoTrim}
+              onChange={(e) => setAutoTrim(e.target.checked)}
+            />
+          </label>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div className="form-control">
+              <label className="label text-xs py-1">Sweep Duration (s)</label>
+              <input
+                type="number"
+                step="0.1"
+                min="1"
+                max="15"
+                className="input input-bordered input-sm font-mono"
+                value={passDurationSec}
+                onChange={(e) => setPassDurationSec(parseFloat(e.target.value) || 3.0)}
+              />
+            </div>
+            <div className="form-control">
+              <label className="label text-xs py-1">Trim Start (s)</label>
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                max="5"
+                disabled={!autoTrim}
+                className="input input-bordered input-sm font-mono"
+                value={trimStartSec}
+                onChange={(e) => setTrimStartSec(parseFloat(e.target.value) || 0)}
+              />
+            </div>
+            <div className="form-control">
+              <label className="label text-xs py-1">Trim End (s)</label>
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                max="5"
+                disabled={!autoTrim}
+                className="input input-bordered input-sm font-mono"
+                value={trimEndSec}
+                onChange={(e) => setTrimEndSec(parseFloat(e.target.value) || 0)}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Locked Convergence Boolean + Offset */}
+        <div className="p-3 bg-base-100 rounded-lg border border-base-300 flex flex-col gap-2">
+          <label className="cursor-pointer flex items-center justify-between">
+            <span className="font-semibold text-sm">
+              Lock Zero-Parallax Convergence (Calibrated to floor posing mark)
+            </span>
+            <input
+              type="checkbox"
+              className="toggle toggle-primary toggle-sm"
+              checked={lockConvergence}
+              onChange={(e) => setLockConvergence(e.target.checked)}
+            />
+          </label>
+
+          <div className="flex items-center gap-3">
+            <input
+              type="range"
+              className="range range-xs range-primary flex-1"
+              min="-0.025"
+              max="0.025"
+              step="0.0001"
+              disabled={!lockConvergence}
+              value={convergenceOffset}
+              onChange={(e) => setConvergenceOffset(parseFloat(e.target.value))}
+            />
+            <span className="font-mono text-xs w-20 text-right">
+              {convergenceOffset.toFixed(4)}
+            </span>
+          </div>
+        </div>
+
+        {/* Loop Dwell & Spotlight Duration */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="form-control">
+            <label className="label text-xs font-semibold">
+              Idle Loop Dwell Time per Hologram (seconds)
+            </label>
+            <input
+              type="number"
+              min="2"
+              max="120"
+              className="input input-bordered input-sm font-mono"
+              value={idleLoopIntervalSec}
+              onChange={(e) => setIdleLoopIntervalSec(parseInt(e.target.value, 10) || 10)}
+            />
+          </div>
+
+          <div className="form-control">
+            <label className="label text-xs font-semibold">
+              Instant Guest Spotlight Duration (seconds)
+            </label>
+            <input
+              type="number"
+              min="3"
+              max="120"
+              className="input input-bordered input-sm font-mono"
+              value={spotlightDurationSec}
+              onChange={(e) => setSpotlightDurationSec(parseInt(e.target.value, 10) || 15)}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Section 4: Pinned Intro Loop Quilts (Event Banner + Legacy Kinect Clips) */}
+      <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-3">
+        <h3 className="m-0 text-base font-bold">
+          4. Pinned Intro Loop Quilts (Banner &amp; Legacy Kinect)
+        </h3>
+        <p className="text-xs opacity-75 m-0">
+          Reference pre-rendered Quilt PNGs inside your linked archive folder to keep them pinned at the start of the 16&quot; display rotation.
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
+          <input
+            type="text"
+            placeholder="Label (e.g., Party Banner)"
+            className="input input-bordered input-sm"
+            value={newIntroLabel}
+            onChange={(e) => setNewIntroLabel(e.target.value)}
+          />
+          <input
+            type="text"
+            placeholder="Filename (e.g., banner_quilt.png)"
+            className="input input-bordered input-sm font-mono"
+            value={newIntroFileName}
+            onChange={(e) => setNewIntroFileName(e.target.value)}
+          />
+          <input
+            type="number"
+            placeholder="Views (48)"
+            className="input input-bordered input-sm font-mono"
+            value={newIntroViews}
+            onChange={(e) => setNewIntroViews(parseInt(e.target.value, 10) || 48)}
+          />
+          <button type="button" className="btn btn-sm btn-secondary" onClick={handleAddPinnedIntro}>
+            + Pin to Loop
+          </button>
+        </div>
+
+        {pinnedIntroAssets.length > 0 && (
+          <div className="flex flex-col gap-1.5 mt-1">
+            {pinnedIntroAssets.map((item, idx) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between px-3 py-1.5 bg-base-100 rounded border border-base-300 text-xs"
+              >
+                <span>
+                  <strong className="mr-2">#{idx + 1}</strong>
+                  {item.label}{' '}
+                  <span className="font-mono opacity-70">
+                    ({item.fileName} • {item.viewCount} views)
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs text-error"
+                  onClick={() => handleRemovePinnedIntro(item.id)}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Submit */}
+      <div className="flex justify-end gap-3">
+        {onCancel && (
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>
+            Cancel
+          </button>
+        )}
+        <button type="submit" className="btn btn-success" disabled={saving}>
+          {saving ? 'Saving...' : '💾 Save Event Configuration'}
+        </button>
+      </div>
+    </form>
+  );
+};

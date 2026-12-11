@@ -14,7 +14,7 @@ const HomePage: NextPage = () => {
         <title>{PRODUCT_NAME_SHORT}</title>
       </Head>
 
-      <div className="flex flex-col items-center gap-2 max-w-5xl mt-8 sm:mt-0">
+      <div className="flex flex-col items-center gap-2 max-w-6xl mt-8 sm:mt-0">
         <h1 className="text-center">
           <mark className="inline-flex">
             <span className="block animate-rotate3d">{PRODUCT_EMOJI}</span>
@@ -23,7 +23,7 @@ const HomePage: NextPage = () => {
         </h1>
         <h2 className="text-center mt-0">{PRODUCT_DESC_SHORT}</h2>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
           <PageCard
             title="🔫 Luma NeRF"
             content={
@@ -59,29 +59,12 @@ const HomePage: NextPage = () => {
             thumbnail="/assets/cover-lightfield.jpg"
           />
 
-          {/* <PageCard
-            title="🕵️ Quilt"
-            content="Re-focus a blurry quilt image."
-            link="/quilt"
-            thumbnail="/assets/cover-quilt.jpg"
-            blurThumbnail
-            alert="⚠️ Experimental"
-          /> */}
-
-          {/* <PageCard
-            title="🏞️ RGBD"
-            content={
-              <>
-                Convert any picture into RGBD image with MiDaS depth estimation on{' '}
-                <ExternalLink href="https://huggingface.co/spaces/moscartong/LookingGlassRGBD">
-                  🤗 Hugging Face
-                </ExternalLink>
-                .
-              </>
-            }
-            link="/rgbd"
-            thumbnail="/assets/cover-rgbd.png"
-          /> */}
+          <PageCard
+            title="🎉 Event"
+            content="Run a live holographic photo booth with 4K webcam capture, local archiving, and Looking Glass loop playback."
+            link="/event"
+            thumbnail="/assets/cover-images.jpg"
+          />
         </div>
       </div>
     </PageContainer>
