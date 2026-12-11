@@ -35,16 +35,14 @@ export interface BuildQuiltOptions {
 }
 
 /**
- * Pure-canvas Quilt builder matching QuiltImage.tsx 1-to-1.
+ * Computes the effective tile aspect ratio after applying any custom cropRegion,
+ * so callers pushing to Looking Glass Bridge / Blocks pass the true tile aspect.
  */
-export function buildQuiltCanvas(
-  inputFrames: HTMLCanvasElement[],
-  options: BuildQuiltOptions = {}
-): HTMLCanvasElement {
-  const { focus = 0, cropRegion, reverseOrder = false, targetAspectRatio = 16 / 9 } = options;
-  const orderedFrames = reverseOrder ? [...inputFrames].reverse() : inputFrames;
-
-  const firstFrame = orderedFrames[0];
+export function getQuiltTileAspect(
+  firstFrame: HTMLCanvasElement | undefined,
+  cropRegion?: Crop,
+  targetAspectRatio = 16 / 9
+): number {
   let tileAspect = firstFrame ? firstFrame.width / firstFrame.height : targetAspectRatio;
 
   if (firstFrame && cropRegion?.width && cropRegion?.height) {
@@ -61,6 +59,22 @@ export function buildQuiltCanvas(
       tileAspect = cropW / cropH;
     }
   }
+
+  return tileAspect;
+}
+
+/**
+ * Pure-canvas Quilt builder matching QuiltImage.tsx 1-to-1.
+ */
+export function buildQuiltCanvas(
+  inputFrames: HTMLCanvasElement[],
+  options: BuildQuiltOptions = {}
+): HTMLCanvasElement {
+  const { focus = 0, cropRegion, reverseOrder = false, targetAspectRatio = 16 / 9 } = options;
+  const orderedFrames = reverseOrder ? [...inputFrames].reverse() : inputFrames;
+
+  const firstFrame = orderedFrames[0];
+  const tileAspect = getQuiltTileAspect(firstFrame, cropRegion, targetAspectRatio);
 
   const frameHeight = Math.floor(FRAME_WIDTH / tileAspect);
   const rows = Math.ceil(orderedFrames.length / COLS);
@@ -178,6 +192,236 @@ export function buildStatusSplashQuilt(
     ctx.fillStyle = '#cbd5e1';
     ctx.font = '26px system-ui, -apple-system, sans-serif';
     ctx.fillText(subline, centerX, centerY + 58);
+
+    ctx.restore();
+  }
+
+  return quiltCanvas;
+}
+
+export interface BuildLogoSplashOptions {
+  viewCount?: number;
+  aspectRatio?: number;
+  glassesPopPx?: number;
+  darkBackground?: boolean;
+  phaseOffset?: number;
+  subtitle?: string;
+}
+
+function loadLogoImage(dataUrl: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+function separateLogoLayers(
+  img: HTMLImageElement,
+  darkBackground: boolean
+): { baseLayer: HTMLCanvasElement; glassesLayer: HTMLCanvasElement } {
+  const maxDim = 560;
+  const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+  const w = Math.max(1, Math.round((img.naturalWidth || 400) * scale));
+  const h = Math.max(1, Math.round((img.naturalHeight || 400) * scale));
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = w;
+  srcCanvas.height = h;
+  const srcCtx = srcCanvas.getContext('2d')!;
+  srcCtx.drawImage(img, 0, 0, w, h);
+
+  const srcData = srcCtx.getImageData(0, 0, w, h);
+  const pixels = srcData.data;
+
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = w;
+  baseCanvas.height = h;
+  const baseCtx = baseCanvas.getContext('2d')!;
+  const baseImg = baseCtx.createImageData(w, h);
+
+  const glassesCanvas = document.createElement('canvas');
+  glassesCanvas.width = w;
+  glassesCanvas.height = h;
+  const glassesCtx = glassesCanvas.getContext('2d')!;
+  const glassesImg = glassesCtx.createImageData(w, h);
+
+  for (let i = 0; i < pixels.length; i += 4) {
+    const r = pixels[i];
+    const g = pixels[i + 1];
+    const b = pixels[i + 2];
+    const a = pixels[i + 3];
+
+    if (a < 12) continue;
+
+    const maxCh = Math.max(r, g, b);
+    const minCh = Math.min(r, g, b);
+    const sat = maxCh - minCh;
+
+    // Color-key high-saturation red or blue/cyan 3D glasses pixels onto foreground Z-pop layer
+    const isRedLens = r > 125 && r - Math.max(g, b) > 52;
+    const isBlueLens = b > 125 && b - Math.max(r, g) > 52;
+
+    if (isRedLens || isBlueLens) {
+      glassesImg.data[i] = r;
+      glassesImg.data[i + 1] = g;
+      glassesImg.data[i + 2] = b;
+      glassesImg.data[i + 3] = a;
+      continue;
+    }
+
+    if (darkBackground) {
+      // Strip near-white background so #000000 canvas shows through cleanly
+      if (minCh > 215 && sat < 35) {
+        continue;
+      }
+
+      // Remap dark line art / ink to crisp silver-white while keeping anti-aliased alpha
+      if (maxCh < 120 && sat < 45) {
+        const inkStrength = 1 - maxCh / 120;
+        baseImg.data[i] = 232;
+        baseImg.data[i + 1] = 238;
+        baseImg.data[i + 2] = 245;
+        baseImg.data[i + 3] = Math.round(a * Math.min(1, inkStrength * 1.25));
+        continue;
+      }
+    }
+
+    baseImg.data[i] = r;
+    baseImg.data[i + 1] = g;
+    baseImg.data[i + 2] = b;
+    baseImg.data[i + 3] = a;
+  }
+
+  baseCtx.putImageData(baseImg, 0, 0);
+  glassesCtx.putImageData(glassesImg, 0, 0);
+
+  return { baseLayer: baseCanvas, glassesLayer: glassesCanvas };
+}
+
+function buildFallbackLogoLayers(darkBackground: boolean): {
+  baseLayer: HTMLCanvasElement;
+  glassesLayer: HTMLCanvasElement;
+} {
+  const w = 520;
+  const h = 360;
+  const ink = darkBackground ? '#e2e8f0' : '#0f172a';
+
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = w;
+  baseCanvas.height = h;
+  const bCtx = baseCanvas.getContext('2d')!;
+
+  bCtx.strokeStyle = ink;
+  bCtx.lineWidth = 5;
+  bCtx.beginPath();
+  bCtx.arc(w / 2, h / 2 - 20, 126, 0, Math.PI * 2);
+  bCtx.stroke();
+
+  bCtx.fillStyle = ink;
+  bCtx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+  bCtx.textAlign = 'center';
+  bCtx.fillText('PHILA3D', w / 2, h / 2 + 64);
+
+  const glassesCanvas = document.createElement('canvas');
+  glassesCanvas.width = w;
+  glassesCanvas.height = h;
+  const gCtx = glassesCanvas.getContext('2d')!;
+
+  const gy = h / 2 - 48;
+  gCtx.lineWidth = 5;
+  gCtx.strokeStyle = '#f8fafc';
+
+  // Left red lens
+  gCtx.fillStyle = '#ef4444';
+  gCtx.fillRect(w / 2 - 84, gy, 72, 42);
+  gCtx.strokeRect(w / 2 - 84, gy, 72, 42);
+
+  // Bridge
+  gCtx.beginPath();
+  gCtx.moveTo(w / 2 - 12, gy + 14);
+  gCtx.lineTo(w / 2 + 12, gy + 14);
+  gCtx.stroke();
+
+  // Right cyan/blue lens
+  gCtx.fillStyle = '#0ea5e9';
+  gCtx.fillRect(w / 2 + 12, gy, 72, 42);
+  gCtx.strokeRect(w / 2 + 12, gy, 72, 42);
+
+  return { baseLayer: baseCanvas, glassesLayer: glassesCanvas };
+}
+
+/**
+ * Generates a calibrated multi-view 3D logo Quilt from a 2D PNG logo (such as the Phila3D
+ * mark with red/blue 3D glasses), placing the red/blue glasses on a forward Z-pop layer
+ * while keeping the portrait/ring at z = 0 on a #000000 dark background.
+ */
+export async function buildLogoSplashQuilt(
+  logoDataUrl?: string,
+  options: BuildLogoSplashOptions = {}
+): Promise<HTMLCanvasElement> {
+  const {
+    viewCount = COLS * 6,
+    aspectRatio = 16 / 9,
+    glassesPopPx = 22,
+    darkBackground = true,
+    phaseOffset = 0,
+    subtitle,
+  } = options;
+
+  const tileW = FRAME_WIDTH;
+  const tileH = Math.floor(FRAME_WIDTH / aspectRatio);
+  const rows = Math.ceil(viewCount / COLS);
+
+  const loadedImg = logoDataUrl ? await loadLogoImage(logoDataUrl) : null;
+  const { baseLayer, glassesLayer } = loadedImg
+    ? separateLogoLayers(loadedImg, darkBackground)
+    : buildFallbackLogoLayers(darkBackground);
+
+  const maxLogoW = tileW * 0.62;
+  const maxLogoH = tileH * (subtitle ? 0.66 : 0.76);
+  const fitScale = Math.min(maxLogoW / baseLayer.width, maxLogoH / baseLayer.height);
+  const drawW = Math.round(baseLayer.width * fitScale);
+  const drawH = Math.round(baseLayer.height * fitScale);
+
+  const quiltCanvas = document.createElement('canvas');
+  quiltCanvas.width = COLS * tileW;
+  quiltCanvas.height = rows * tileH;
+
+  const ctx = quiltCanvas.getContext('2d')!;
+  ctx.fillStyle = darkBackground ? '#000000' : '#ffffff';
+  ctx.fillRect(0, 0, quiltCanvas.width, quiltCanvas.height);
+
+  for (let i = 0; i < viewCount; i++) {
+    const col = i % COLS;
+    const row = rows - 1 - Math.floor(i / COLS);
+    const originX = col * tileW;
+    const originY = row * tileH;
+
+    const norm = (viewCount > 1 ? i / (viewCount - 1) - 0.5 : 0) + phaseOffset;
+    const glassesShiftX = -norm * glassesPopPx;
+
+    const destX = originX + (tileW - drawW) / 2;
+    const destY = originY + (tileH - drawH) / 2 - (subtitle ? 14 : 0);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(originX, originY, tileW, tileH);
+    ctx.clip();
+
+    // 1. Zero-parallax base mark (portrait, circular border, wordmark at z = 0)
+    ctx.drawImage(baseLayer, destX, destY, drawW, drawH);
+
+    // 2. Foreground Z-pop layer (red/blue 3D glasses stepping forward out of the screen)
+    ctx.drawImage(glassesLayer, destX + glassesShiftX, destY, drawW, drawH);
+
+    if (subtitle) {
+      ctx.fillStyle = darkBackground ? '#94a3b8' : '#475569';
+      ctx.font = '600 22px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(subtitle, originX + tileW / 2, originY + tileH - 32);
+    }
 
     ctx.restore();
   }

@@ -21,6 +21,8 @@ export interface PinnedIntroAsset {
   aspectRatio: number; // e.g., 16 / 9
 }
 
+export type StandbyMode = 'logo' | 'black';
+
 export interface EventConfig {
   id: string;
   name: string; // e.g., "26th Annual NonDenominational Party"
@@ -55,6 +57,15 @@ export interface EventConfig {
   // Display loop & spotlight timing
   idleLoopIntervalSec: number; // Dwell time per quilt in idle rotation (default 10s)
   spotlightDurationSec: number; // Instant spotlight hold for new capture (default 15s)
+
+  // Standby & 3D logo branding
+  standbyMode: StandbyMode; // 'logo' | 'black' when paused, empty, or in manual standby
+  logoDataUrl?: string; // Optional 2D PNG logo (e.g., Phila3D mark with red/blue 3D glasses)
+  logoFileName?: string;
+  logoGlassesPopPx: number; // Forward Z-pop parallax shift in px for red/blue 3D glasses
+  logoDarkBackground: boolean; // Convert white background to #000000 & dark ink to silver/white
+  includeLogoInLoop: boolean; // Insert 3D logo Quilt into idle rotation every N captures
+  logoLoopEveryN: number; // Cadence in captures when includeLogoInLoop is true
 
   // Event banner + legacy Kinect quilts pinned at index 0+
   pinnedIntroAssets: PinnedIntroAsset[];
@@ -137,6 +148,11 @@ export function createDefaultEventConfig(
     convergenceOffset: 0,
     idleLoopIntervalSec: 10,
     spotlightDurationSec: 15,
+    standbyMode: 'logo',
+    logoGlassesPopPx: 22,
+    logoDarkBackground: true,
+    includeLogoInLoop: false,
+    logoLoopEveryN: 4,
     pinnedIntroAssets: [],
     ...overrides,
   };
@@ -165,161 +181,3 @@ function openEventDb(): Promise<IDBDatabase> {
     };
 
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error('Failed to open Event IndexedDB.'));
-  });
-}
-
-// --- Events CRUD ---
-
-export async function listEvents(): Promise<EventConfig[]> {
-  const db = await openEventDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(EVENTS_STORE, 'readonly');
-    const store = tx.objectStore(EVENTS_STORE);
-    const req = store.getAll();
-
-    req.onsuccess = () => {
-      const items = (req.result as EventConfig[]) || [];
-      items.sort((a, b) => b.updatedAt - a.updatedAt);
-      resolve(items);
-    };
-    req.onerror = () => reject(req.error);
-  });
-}
-
-export async function getEvent(id: string): Promise<EventConfig | undefined> {
-  const db = await openEventDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(EVENTS_STORE, 'readonly');
-    const req = tx.objectStore(EVENTS_STORE).get(id);
-    req.onsuccess = () => resolve(req.result as EventConfig | undefined);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-export async function saveEvent(event: EventConfig): Promise<EventConfig> {
-  const db = await openEventDb();
-  const updated: EventConfig = { ...event, updatedAt: Date.now() };
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(EVENTS_STORE, 'readwrite');
-    const req = tx.objectStore(EVENTS_STORE).put(updated);
-    req.onsuccess = () => resolve(updated);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-export async function deleteEvent(id: string): Promise<void> {
-  const db = await openEventDb();
-  const captures = await listCapturesForEvent(id);
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([EVENTS_STORE, CAPTURES_STORE], 'readwrite');
-    tx.objectStore(EVENTS_STORE).delete(id);
-    const captureStore = tx.objectStore(CAPTURES_STORE);
-    for (const c of captures) {
-      captureStore.delete(c.id);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-// --- Captures CRUD ---
-
-export async function listCapturesForEvent(eventId: string): Promise<EventCaptureRecord[]> {
-  const db = await openEventDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(CAPTURES_STORE, 'readonly');
-    const index = tx.objectStore(CAPTURES_STORE).index('eventId');
-    const req = index.getAll(eventId);
-
-    req.onsuccess = () => {
-      const items = (req.result as EventCaptureRecord[]) || [];
-      items.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
-      resolve(items);
-    };
-    req.onerror = () => reject(req.error);
-  });
-}
-
-export async function getNextSequenceNumber(eventId: string): Promise<number> {
-  const existing = await listCapturesForEvent(eventId);
-  if (!existing.length) return 1;
-  return Math.max(...existing.map((c) => c.sequenceNumber)) + 1;
-}
-
-export async function saveCapture(capture: EventCaptureRecord): Promise<EventCaptureRecord> {
-  const db = await openEventDb();
-  const updated: EventCaptureRecord = { ...capture, updatedAt: Date.now() };
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(CAPTURES_STORE, 'readwrite');
-    const req = tx.objectStore(CAPTURES_STORE).put(updated);
-    req.onsuccess = () => resolve(updated);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-export async function patchCapture(
-  id: string,
-  patch: Partial<EventCaptureRecord>
-): Promise<EventCaptureRecord | undefined> {
-  const db = await openEventDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(CAPTURES_STORE, 'readwrite');
-    const store = tx.objectStore(CAPTURES_STORE);
-    const getReq = store.get(id);
-
-    getReq.onsuccess = () => {
-      const existing = getReq.result as EventCaptureRecord | undefined;
-      if (!existing) {
-        resolve(undefined);
-        return;
-      }
-      const next: EventCaptureRecord = { ...existing, ...patch, updatedAt: Date.now() };
-      const putReq = store.put(next);
-      putReq.onsuccess = () => resolve(next);
-      putReq.onerror = () => reject(putReq.error);
-    };
-    getReq.onerror = () => reject(getReq.error);
-  });
-}
-
-// --- File System Access API Helpers ---
-
-export async function verifyDirectoryPermission(
-  dirHandle?: DirectoryHandleWithPermissions,
-  requestIfNeeded = false
-): Promise<boolean> {
-  if (!dirHandle) return false;
-  try {
-    if (dirHandle.queryPermission) {
-      const current = await dirHandle.queryPermission({ mode: 'readwrite' });
-      if (current === 'granted') return true;
-    }
-    if (requestIfNeeded && dirHandle.requestPermission) {
-      const requested = await dirHandle.requestPermission({ mode: 'readwrite' });
-      return requested === 'granted';
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-export async function writeBlobToEventDir(
-  dirHandle: DirectoryHandleWithPermissions,
-  fileName: string,
-  blob: Blob
-): Promise<void> {
-  const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
-  const writable = await fileHandle.createWritable();
-  await writable.write(blob);
-  await writable.close();
-}
-
-export async function readFileFromEventDir(
-  dirHandle: DirectoryHandleWithPermissions,
-  fileName: string
-): Promise<File> {
-  const fileHandle = await dirHandle.getFileHandle(fileName, { create: false });
-  return fileHandle.getFile();
-}

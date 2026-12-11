@@ -79,6 +79,22 @@ class HoloPlayClient {
       console.error(TAG, 'error', error);
     }
   };
+
+  /**
+   * clear Looking Glass display to solid black
+   * @param {HoloPlayClientOptions} [options]
+   */
+  clearDisplay = async (options) => {
+    const blank = document.createElement('canvas');
+    blank.width = COLS * 16;
+    blank.height = 6 * 9;
+    const ctx = blank.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, blank.width, blank.height);
+    }
+    await this.showQuiltImage(blank, COLS * 6, options);
+  };
 }
 
 export const holoplayClient = new HoloPlayClient();
