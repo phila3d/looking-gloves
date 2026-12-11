@@ -7,6 +7,7 @@ import useBlocksAPI from '@/components/blocks/useBlocksAPI';
 import { useSequence } from '@/components/editor/useSequence';
 import { LightFieldCropEditor } from '@/components/processors/LightFieldCropEditor';
 import { LightFieldFocusEditor } from '@/components/processors/LightFieldFocusEditor';
+import { VideoFramesExtractor } from '@/components/processors/VideoFramesExtractor';
 import { canvasToBlob, drawBlobToCanvas } from '@/utils/canvas';
 import { COLS } from '@/utils/constant';
 import {
@@ -23,7 +24,6 @@ import {
   buildQuiltCanvas,
   buildStatusSplashQuilt,
   canvasToPngBlob,
-  extractFramesFromVideoBlob,
 } from '@/utils/quiltBuilder';
 
 export interface EventCaptureReviewProps {
@@ -41,7 +41,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   const {
     frames,
     setFrames,
-    setSourceFrames,
     focus,
     setFocus,
     cropRegion,
@@ -50,30 +49,29 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     reset,
   } = useSequence();
 
-  const [captures, setCaptures] = useState<EventCaptureRecord[]>([]);
+  const [allCaptures, setAllCaptures] = useState<EventCaptureRecord[]>([]);
+  const [showDiscarded, setShowDiscarded] = useState<boolean>(false);
   const [selectedCapture, setSelectedCapture] = useState<EventCaptureRecord | undefined>(
     initialCapture
   );
+  const [rawVideoFile, setRawVideoFile] = useState<File | null>(null);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
 
-  const [trimStartSec, setTrimStartSec] = useState<number>(initialCapture?.trimStartSec ?? event.trimStartSec);
-  const [trimEndSec, setTrimEndSec] = useState<number>(initialCapture?.trimEndSec ?? event.trimEndSec);
   const [reverseOrder, setReverseOrder] = useState<boolean>(
     initialCapture?.reverseViewOrder ?? event.reverseViewOrder
   );
-  const [editorStep, setEditorStep] = useState<'focus' | 'crop'>('focus');
+  const [editorStep, setEditorStep] = useState<'trim' | 'focus' | 'crop'>('trim');
   const [loadingVideo, setLoadingVideo] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
 
   const loadCaptures = useCallback(async () => {
     const ok = await verifyDirectoryPermission(event.dirHandle, true);
     const items = await listCapturesForEvent(event.id);
-    const active = items.filter((c) => c.status === 'active');
-    setCaptures(active);
+    setAllCaptures(items);
 
     if (ok && event.dirHandle) {
       const thumbs: Record<string, string> = {};
-      for (const item of active) {
+      for (const item of items) {
         try {
           const file = await readFileFromEventDir(event.dirHandle, item.quiltFileName);
           thumbs[item.id] = URL.createObjectURL(file);
@@ -92,9 +90,9 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     };
   }, [loadCaptures]);
 
-  // Hydrate useSequence from the saved raw video file
+  // Load the saved raw video file so Step 1 opens the live VideoFramesExtractor trim preview
   const openCaptureForEdit = useCallback(
-    async (capture: EventCaptureRecord, customStart = capture.trimStartSec, customEnd = capture.trimEndSec) => {
+    async (capture: EventCaptureRecord) => {
       if (!event.dirHandle) {
         toast.error('Event folder handle missing.');
         return;
@@ -102,10 +100,11 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
       setLoadingVideo(true);
       setSelectedCapture(capture);
-      setTrimStartSec(customStart);
-      setTrimEndSec(customEnd);
       setReverseOrder(capture.reverseViewOrder);
-      setEditorStep('focus');
+      setEditorStep('trim');
+      setEnforceOrder(true);
+      setFocus(capture.convergenceOffset || 0);
+      setCropRegion(event.cropRegion);
 
       // Show "Processing hologram..." on the 16" display while re-editing
       const splash = buildStatusSplashQuilt('Processing hologram...', 'Adjusting timing & depth', {
@@ -118,26 +117,15 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
       try {
         const videoFile = await readFileFromEventDir(event.dirHandle, capture.rawVideoFileName);
-        const { frames: extracted } = await extractFramesFromVideoBlob(videoFile, {
-          targetCount: capture.viewCount || event.targetFrameCount,
-          trimStartSec: customStart,
-          trimEndSec: customEnd,
-        });
-
-        const ordered = capture.reverseViewOrder ? [...extracted].reverse() : extracted;
-        setEnforceOrder(true);
-        setSourceFrames(ordered);
-        setFrames(ordered);
-        setFocus(capture.convergenceOffset || 0);
-        setCropRegion(event.cropRegion);
+        setRawVideoFile(videoFile);
       } catch (err) {
-        console.error('Failed to hydrate video for re-edit:', err);
+        console.error('Failed to load video for re-edit:', err);
         toast.error('Could not load saved raw video file from folder.');
       } finally {
         setLoadingVideo(false);
       }
     },
-    [event, setEnforceOrder, setSourceFrames, setFrames, setFocus, setCropRegion]
+    [event, setEnforceOrder, setFocus, setCropRegion]
   );
 
   useEffect(() => {
@@ -145,6 +133,36 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       openCaptureForEdit(initialCapture);
     }
   }, [initialCapture, openCaptureForEdit]);
+
+  // Hide a bad take from the UI and 16" loop while keeping the raw video & Quilt files on disk
+  const handleToggleDiscard = async (capture: EventCaptureRecord) => {
+    const isCurrentlyDiscarded = capture.status === 'discarded';
+    const nextStatus = isCurrentlyDiscarded ? 'active' : 'discarded';
+
+    await patchCapture(capture.id, { status: nextStatus });
+
+    if (!isCurrentlyDiscarded && selectedCapture?.id === capture.id) {
+      setSelectedCapture(undefined);
+      setRawVideoFile(null);
+    }
+
+    const seqLabel = String(capture.sequenceNumber).padStart(3, '0');
+    if (isCurrentlyDiscarded) {
+      toast.success(`Restored #${seqLabel} to event view`);
+    } else {
+      toast.info(`Hid #${seqLabel} from view (files kept on disk)`);
+    }
+
+    await loadCaptures();
+  };
+
+  // Called when VideoFramesExtractor finishes extracting trimmed frames
+  const handleTrimDone = () => {
+    if (reverseOrder && frames?.length) {
+      setFrames([...frames].reverse());
+    }
+    setEditorStep('focus');
+  };
 
   const handleSaveAndRepush = async () => {
     if (!selectedCapture || !frames?.length || !event.dirHandle) return;
@@ -154,7 +172,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       const quiltCanvas = buildQuiltCanvas(frames, {
         focus,
         cropRegion,
-        reverseOrder: false, // Already applied during hydration/toggle
+        reverseOrder: false, // Already applied on trim / toggle
         targetAspectRatio: selectedCapture.aspectRatio,
       });
 
@@ -162,8 +180,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       await writeBlobToEventDir(event.dirHandle, selectedCapture.quiltFileName, pngBlob);
 
       const updated = await patchCapture(selectedCapture.id, {
-        trimStartSec,
-        trimEndSec,
         convergenceOffset: focus,
         reverseViewOrder: reverseOrder,
         blocksSyncStatus: loggedIn ? 'syncing' : selectedCapture.blocksSyncStatus,
@@ -227,32 +243,69 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
   };
 
+  const discardedCount = allCaptures.filter((c) => c.status === 'discarded').length;
+  const visibleCaptures = showDiscarded
+    ? allCaptures
+    : allCaptures.filter((c) => c.status === 'active');
+
   return (
     <div className="w-full max-w-5xl flex flex-col gap-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="m-0">Review &amp; Re-Edit — {event.name}</h2>
           <p className="m-0 text-xs opacity-75">
-            Select any capture to adjust rail trim, zero-parallax focus, or crop and re-push to the 16&quot; display.
+            Select any capture to trim start/end, adjust focus, or crop and re-push to the 16&quot; display.
           </p>
         </div>
-        <button type="button" className="btn btn-sm btn-ghost" onClick={onBack}>
-          ← Back
-        </button>
+        <div className="flex items-center gap-2">
+          {discardedCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost border border-base-300"
+              onClick={() => setShowDiscarded(!showDiscarded)}
+            >
+              {showDiscarded ? 'Hide Deleted' : `Show Hidden (${discardedCount})`}
+            </button>
+          )}
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onBack}>
+            ← Back
+          </button>
+        </div>
       </div>
 
-      {/* Capture Filmstrip */}
+      {/* Capture Filmstrip (All Captures in Event) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-        {captures.map((cap) => {
+        {visibleCaptures.map((cap) => {
           const isSelected = selectedCapture?.id === cap.id;
+          const isDiscarded = cap.status === 'discarded';
           return (
             <div
               key={cap.id}
               className={cls(
-                'card bg-base-200 border p-2 flex flex-col gap-2',
-                isSelected ? 'border-primary ring-2 ring-primary/40' : 'border-base-300'
+                'card bg-base-200 border p-2 flex flex-col gap-2 relative',
+                isSelected ? 'border-primary ring-2 ring-primary/40' : 'border-base-300',
+                isDiscarded && 'opacity-50'
               )}
             >
+              {/* Quick Hide / Restore Button */}
+              <button
+                type="button"
+                className={cls(
+                  'btn btn-circle btn-xs absolute top-3 right-3 z-10 shadow',
+                  isDiscarded
+                    ? 'btn-warning'
+                    : 'bg-black/75 hover:bg-error text-white border-none'
+                )}
+                onClick={() => handleToggleDiscard(cap)}
+                title={
+                  isDiscarded
+                    ? 'Restore capture to active view'
+                    : 'Hide bad take from view & 16" loop (keeps files on disk)'
+                }
+              >
+                {isDiscarded ? '↩' : '✕'}
+              </button>
+
               <div className="aspect-video bg-black rounded overflow-hidden">
                 {thumbnails[cap.id] && (
                   // eslint-disable-next-line @next/next/no-img-element
@@ -264,7 +317,10 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                 )}
               </div>
               <div className="flex items-center justify-between text-xs font-semibold">
-                <span>#{String(cap.sequenceNumber).padStart(3, '0')}</span>
+                <span>
+                  #{String(cap.sequenceNumber).padStart(3, '0')}
+                  {isDiscarded && <span className="text-error ml-1">(Hidden)</span>}
+                </span>
                 <span className="badge badge-xs">{cap.blocksSyncStatus}</span>
               </div>
               <div className="flex gap-1">
@@ -288,69 +344,40 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         })}
       </div>
 
-      {/* Manual Trim + Existing Focus & Crop Editors */}
+      {/* Full 3-Step /video Capture Pipeline: 1. Trim -> 2. Focus -> 3. Crop */}
       {selectedCapture && (
         <div className="p-5 rounded-xl bg-base-200/80 border border-base-300 flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-base-300 pb-3">
             <h3 className="m-0">
               Editing Capture #{String(selectedCapture.sequenceNumber).padStart(3, '0')}
             </h3>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className={cls('btn btn-xs', editorStep === 'trim' ? 'btn-primary' : 'btn-ghost')}
+                onClick={() => setEditorStep('trim')}
+              >
+                1. Trim Start &amp; End
+              </button>
               <button
                 type="button"
                 className={cls('btn btn-xs', editorStep === 'focus' ? 'btn-primary' : 'btn-ghost')}
+                disabled={!frames?.length}
                 onClick={() => setEditorStep('focus')}
               >
-                1. Focus / Parallax
+                2. Focus / Parallax
               </button>
               <button
                 type="button"
                 className={cls('btn btn-xs', editorStep === 'crop' ? 'btn-primary' : 'btn-ghost')}
+                disabled={!frames?.length}
                 onClick={() => setEditorStep('crop')}
               >
-                2. Crop Box
+                3. Crop Box
               </button>
-            </div>
-          </div>
-
-          {/* Rail Trim & Direction Controls */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-base-100 p-3 rounded-lg">
-            <label className="form-control">
-              <span className="label-text text-xs font-semibold">
-                Trim Start ({trimStartSec.toFixed(2)}s)
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={1.5}
-                step={0.05}
-                value={trimStartSec}
-                className="range range-xs"
-                onChange={(e) => setTrimStartSec(parseFloat(e.target.value))}
-                onMouseUp={() => openCaptureForEdit(selectedCapture, trimStartSec, trimEndSec)}
-              />
-            </label>
-
-            <label className="form-control">
-              <span className="label-text text-xs font-semibold">
-                Trim End ({trimEndSec.toFixed(2)}s)
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={1.5}
-                step={0.05}
-                value={trimEndSec}
-                className="range range-xs"
-                onChange={(e) => setTrimEndSec(parseFloat(e.target.value))}
-                onMouseUp={() => openCaptureForEdit(selectedCapture, trimStartSec, trimEndSec)}
-              />
-            </label>
-
-            <div className="flex items-end">
               <button
                 type="button"
-                className="btn btn-xs btn-outline w-full"
+                className="btn btn-xs btn-outline"
                 onClick={() => {
                   const nextRev = !reverseOrder;
                   setReverseOrder(nextRev);
@@ -368,6 +395,12 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
             </div>
           ) : (
             <>
+              <VideoFramesExtractor
+                activated={editorStep === 'trim'}
+                initialFile={rawVideoFile}
+                hideFileInput
+                onDone={handleTrimDone}
+              />
               <LightFieldFocusEditor
                 activated={editorStep === 'focus'}
                 onDone={() => setEditorStep('crop')}
@@ -377,16 +410,18 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                 onDone={handleSaveAndRepush}
               />
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-base-300">
-                <button
-                  type="button"
-                  className={cls('btn btn-success', { loading: saving })}
-                  disabled={saving || !frames?.length}
-                  onClick={handleSaveAndRepush}
-                >
-                  Overwrite Quilt &amp; Push to 16&quot; Display
-                </button>
-              </div>
+              {editorStep !== 'trim' && (
+                <div className="flex justify-end gap-2 pt-2 border-t border-base-300">
+                  <button
+                    type="button"
+                    className={cls('btn btn-success', { loading: saving })}
+                    disabled={saving || !frames?.length}
+                    onClick={handleSaveAndRepush}
+                  >
+                    Overwrite Quilt &amp; Push to 16&quot; Display
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>

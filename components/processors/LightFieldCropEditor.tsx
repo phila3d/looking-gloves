@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Cropper } from '@/components/common/Cropper';
 import { IconButton } from '@/components/common/IconButton';
 import { LightFieldFocusViewer } from '@/components/common/LightFieldFocusViewer';
-import { focusScale, useSequence } from '@/components/editor/useSequence';
+import { useSequence } from '@/components/editor/useSequence';
 import { scrollToBottom } from '@/utils/dom';
 import { SequenceProcessorInfo } from './types';
 
@@ -13,8 +13,8 @@ export const LightFieldCropEditor: SequenceProcessorInfo = ({ activated, onDone 
   const videoRatio = frames?.[0] ? frames[0].width / frames[0].height : 16 / 9;
 
   const [aspectPreset, setAspectPreset] = useState<string>('native');
-  const [customW, setCustomW] = useState<number>(3);
-  const [customH, setCustomH] = useState<number>(4);
+  const [customW] = useState<number>(3);
+  const [customH] = useState<number>(4);
 
   // Determine active ratio number
   const currentRatio =
@@ -65,14 +65,19 @@ export const LightFieldCropEditor: SequenceProcessorInfo = ({ activated, onDone 
         </select>
       </div>
 
-<div className="w-full relative">
+      <div className="w-full relative [&_.ReactCrop]:w-full [&_.ReactCrop]:block">
         <Cropper
           targetRatio={currentRatio}
           sourceRatio={videoRatio}
           crop={cropRegion}
           onChange={setCropRegion}
         >
-          <LightFieldFocusViewer focus={focus} frames={frames} />
+          <div
+            className="w-full relative overflow-hidden bg-black/90"
+            style={{ aspectRatio: `${videoRatio}` }}
+          >
+            <LightFieldFocusViewer focus={focus} frames={frames} />
+          </div>
         </Cropper>
       </div>
 

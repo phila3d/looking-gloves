@@ -1,11 +1,10 @@
 import styled from '@emotion/styled';
 import { Slider } from '@mui/material';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { FC, useState, useEffect, useRef } from 'react';
 
 import { IconButton } from '@/components/common/IconButton';
 import { useProgress } from '@/components/editor/useProgress';
 import { useSequence } from '@/components/editor/useSequence';
-import { SequenceProcessorInfo } from '@/components/processors/types';
 import { drawSourceToCanvas } from '@/utils/canvas';
 import { COLS } from '@/utils/constant';
 
@@ -69,7 +68,19 @@ const StyledSlider = styled(Slider)<{ showcenter: string }>`
   }
 `;
 
-export const VideoFramesExtractor: SequenceProcessorInfo = ({ activated, onDone }) => {
+export interface VideoFramesExtractorProps {
+  activated: boolean;
+  onDone: () => void;
+  initialFile?: File | null;
+  hideFileInput?: boolean;
+}
+
+export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: string } = ({
+  activated,
+  onDone,
+  initialFile,
+  hideFileInput = false,
+}) => {
   const { updateProgress } = useProgress();
   const { sourceFrames, setSourceFrames, setFrames } = useSequence();
   const { setSourceInfo } = useSource();
@@ -110,9 +121,9 @@ export const VideoFramesExtractor: SequenceProcessorInfo = ({ activated, onDone 
     return drawSourceToCanvas(videoRef.current!, frameWidth.current, frameHeight.current);
   };
 
-  // Reset internal state cleanly when user clicks "+" to start over
+  // Reset internal state cleanly when user clicks "+" to start over (only when no initialFile is passed)
   useEffect(() => {
-    if (activated && (!sourceFrames || sourceFrames.length === 0)) {
+    if (!initialFile && activated && (!sourceFrames || sourceFrames.length === 0)) {
       setIsLoaded(false);
       setProcessing(false);
       setIsPlaying(false);
@@ -130,7 +141,7 @@ export const VideoFramesExtractor: SequenceProcessorInfo = ({ activated, onDone 
         videoRef.current.src = '';
       }
     }
-  }, [activated, sourceFrames]);
+  }, [activated, sourceFrames, initialFile]);
 
   const onVideoMetadataLoaded = () => {
     const videoDuration = videoRef.current!.duration;
@@ -379,7 +390,7 @@ export const VideoFramesExtractor: SequenceProcessorInfo = ({ activated, onDone 
 
     const totalFramesInSegment = Math.floor(totalDuration * ASSUMED_FPS);
     const numberOfFramesToExtract = Math.ceil(totalFramesInSegment / COLS) * COLS;
-    expectedNumberOfFrames.current = Math.min(numberOfFramesToExtract, 48);
+    expectedNumberOfFrames.current = Math.max(COLS, Math.min(numberOfFramesToExtract, 48));
 
     frameIndexRef.current = 0;
     updateProgress(0, 'Extracting video frames ...');
@@ -429,28 +440,28 @@ export const VideoFramesExtractor: SequenceProcessorInfo = ({ activated, onDone 
   };
 
   useEffect(() => {
+    const activeFile = initialFile || files?.[0];
+    if (!activeFile) return;
+
     if (videoRef.current?.src) {
       URL.revokeObjectURL(videoRef.current.src);
       videoRef.current.src = '';
     }
 
-    if (files?.[0]) {
-      setIsLoaded(false);
-      setIsPlaying(false);
-      setIsExpanded(false);
-      setShowImbalanceWarning(false);
-      setBlinkTimes([]);
-      setVideoFrames(NoFrames);
+    setIsLoaded(false);
+    setIsPlaying(false);
+    setIsExpanded(false);
+    setShowImbalanceWarning(false);
+    setBlinkTimes([]);
+    setVideoFrames(NoFrames);
 
-      const file = files[0];
-      const url = URL.createObjectURL(file);
-      if (videoRef.current) {
-        videoRef.current.src = url;
-      }
-
-      setSourceInfo({ title: file.name, sourceType: 'file' });
+    const url = URL.createObjectURL(activeFile);
+    if (videoRef.current) {
+      videoRef.current.src = url;
     }
-  }, [files]);
+
+    setSourceInfo({ title: activeFile.name, sourceType: 'file' });
+  }, [files, initialFile, activated]);
 
   useEffect(() => {
     if (
@@ -480,16 +491,19 @@ export const VideoFramesExtractor: SequenceProcessorInfo = ({ activated, onDone 
 
   return (
     <div className="flex flex-col items-center md:items-start gap-3 max-w-full">
-      <h2>Please select a video file</h2>
-
-      <input
-        ref={inputRef}
-        type="file"
-        accept="video/*"
-        disabled={processing}
-        className="file-input h-auto w-full sm:w-96 mt-1"
-        onChange={(e) => setFiles(e.target.files)}
-      />
+      {!hideFileInput && (
+        <>
+          <h2>Please select a video file</h2>
+          <input
+            ref={inputRef}
+            type="file"
+            accept="video/*"
+            disabled={processing}
+            className="file-input h-auto w-full sm:w-96 mt-1"
+            onChange={(e) => setFiles(e.target.files)}
+          />
+        </>
+      )}
 
       {/* Dynamic Container Width (max-w-xl normally, max-w-4xl when expanded) */}
       <div
