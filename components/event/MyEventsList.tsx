@@ -101,9 +101,11 @@ export const MyEventsList: FC<MyEventsListProps> = ({
             Launch a live 16&quot; Looking Glass photo booth or review and re-edit past captures.
           </p>
         </div>
-        <button type="button" className="btn btn-primary btn-sm" onClick={onCreateNew}>
-          + Create New Event
-        </button>
+        {items.length > 0 && (
+          <button type="button" className="btn btn-primary btn-sm" onClick={onCreateNew}>
+            + Create New Event
+          </button>
+        )}
       </div>
 
       {loading ? (
