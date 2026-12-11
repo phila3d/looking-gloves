@@ -69,7 +69,7 @@ const StyledSlider = styled(Slider)<{ showcenter: string }>`
 `;
 
 export interface VideoFramesExtractorProps {
-  activated: boolean;
+  activated?: boolean;
   onDone: () => void;
   initialFile?: File | null;
   hideFileInput?: boolean;

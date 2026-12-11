@@ -382,16 +382,16 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         });
 
         // Attach to selected event playlist if supported by the SDK instance
-        if (event.blocksPlaylistId && hologram?.id) {
+       if (event.blocksPlaylistId && hologram?.id) {
           const clientWithPlaylist = blocksClient as unknown as {
             addHologramToPlaylist?: (playlistId: string, hologramId: string) => Promise<unknown>;
           };
-          await clientWithPlaylist.addHologramToPlaylist?.(event.blocksPlaylistId, hologram.id);
+          await clientWithPlaylist.addHologramToPlaylist?.(event.blocksPlaylistId, String(hologram.id));
         }
 
         await patchCapture(capture.id, {
           blocksSyncStatus: 'synced',
-          blocksHologramId: hologram?.id,
+          blocksHologramId: hologram?.id != null ? String(hologram.id) : undefined,
           blocksPermalink: hologram?.permalink,
           blocksError: undefined,
         });

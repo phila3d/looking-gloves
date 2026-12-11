@@ -222,17 +222,17 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
             quiltRows: rows,
             quiltTileCount: frames.length,
           });
-
-          if (event.blocksPlaylistId && hologram?.id) {
+// Attach to selected event playlist if supported by the SDK instance
+ if (event.blocksPlaylistId && hologram?.id) {
             const clientWithPlaylist = blocksClient as unknown as {
               addHologramToPlaylist?: (playlistId: string, hologramId: string) => Promise<unknown>;
             };
-            await clientWithPlaylist.addHologramToPlaylist?.(event.blocksPlaylistId, hologram.id);
+            await clientWithPlaylist.addHologramToPlaylist?.(event.blocksPlaylistId, String(hologram.id));
           }
 
           await patchCapture(selectedCapture.id, {
             blocksSyncStatus: 'synced',
-            blocksHologramId: hologram?.id,
+            blocksHologramId: hologram?.id != null ? String(hologram.id) : undefined,
             blocksPermalink: hologram?.permalink,
             blocksError: undefined,
           });
