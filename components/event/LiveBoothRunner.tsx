@@ -504,4 +504,288 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       });
 
       const quiltPngBlob = await canvasToPngBlob(quiltCanvas);
-      await writeBlobToEventDir(event.dirHandle, quiltFileName, quiltPngBlob
+      await writeBlobToEventDir(event.dirHandle, quiltFileName, quiltPngBlob);
+
+      const now = Date.now();
+      const record: EventCaptureRecord = {
+        id: crypto.randomUUID(),
+        eventId: event.id,
+        sequenceNumber: seq,
+        createdAt: now,
+        updatedAt: now,
+        rawVideoFileName,
+        quiltFileName,
+        viewCount: frames.length,
+        aspectRatio: effectiveAspect,
+        trimStartSec: event.autoTrim ? event.trimStartSec : 0,
+        trimEndSec: event.autoTrim ? event.trimEndSec : 0,
+        convergenceOffset: event.lockConvergence ? event.convergenceOffset : 0,
+        reverseViewOrder: event.reverseViewOrder,
+        status: 'active',
+        blocksSyncStatus: loggedIn ? 'pending' : 'error',
+        blocksError: loggedIn ? undefined : 'Not logged in to Looking Glass Blocks when captured',
+      };
+
+      await saveCapture(record);
+
+      // Add to local loop queue
+      const newEntry: LoopEntry = {
+        id: record.id,
+        label: `#${String(seq).padStart(3, '0')}`,
+        canvas: quiltCanvas,
+        viewCount: record.viewCount,
+        isIntro: false,
+      };
+      setLoopQueue((prev) => [...prev, newEntry]);
+      setCaptures((prev) => [...prev, record]);
+      setStatusNote(`Ready — ${loopQueue.length + 1} hologram(s) in rotation loop`);
+
+      // 4. Instant Guest Spotlight on 16" display
+      await holoplayClient.showQuiltImage(quiltCanvas, record.viewCount, { silent: true });
+      setSpotlightCapture(record);
+      setSpotlightRemainingSec(Math.max(3, event.spotlightDurationSec || 15));
+      setStage('spotlight');
+
+      // 5. Queue non-blocking Blocks sync
+      void queueBlocksUpload(record, quiltCanvas);
+
+      // If operator disabled autoTrim or lockConvergence, jump straight to Re-edit
+      if (!event.autoTrim || !event.lockConvergence) {
+        onEditCapture(record);
+      }
+    } catch (err) {
+      console.error('Capture pipeline failed:', err);
+      toast.error('Failed to process capture. Resuming idle loop.');
+      setStage('idle');
+    }
+  }, [stage, cameraReady, event, loggedIn, loopQueue.length, queueBlocksUpload, onEditCapture]);
+
+  // Spacebar shortcut for hands-free booth triggering
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && document.activeElement?.tagName !== 'INPUT') {
+        e.preventDefault();
+        if (stage === 'idle' || stage === 'standby') {
+          triggerCaptureSequence();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [stage, triggerCaptureSequence]);
+
+  // Spotlight Recovery Action 1: Cancel & Edit
+  const handleCancelAndEdit = () => {
+    if (!spotlightCapture) return;
+    const target = spotlightCapture;
+    if (processingSplashRef.current) {
+      holoplayClient.showQuiltImage(processingSplashRef.current, event.targetFrameCount, {
+        silent: true,
+      });
+    }
+    setSpotlightCapture(null);
+    setStage('idle');
+    onEditCapture(target);
+  };
+
+  // Spotlight Recovery Action 2: Cancel & Discard
+  const handleCancelAndDiscard = async () => {
+    if (!spotlightCapture) return;
+    const target = spotlightCapture;
+    await patchCapture(target.id, { status: 'discarded' });
+    setLoopQueue((prev) => prev.filter((item) => item.id !== target.id));
+    setCaptures((prev) => prev.filter((item) => item.id !== target.id));
+    setSpotlightCapture(null);
+    setStage('idle');
+    toast.info(`Discarded capture #${String(target.sequenceNumber).padStart(3, '0')}`);
+  };
+
+  // Live adjustment of idle loop interval
+  const handleIdleIntervalChange = async (seconds: number) => {
+    const updated = await saveEvent({ ...event, idleLoopIntervalSec: seconds });
+    setEvent(updated);
+  };
+
+  return (
+    <div className="w-full max-w-5xl flex flex-col gap-4 pb-10">
+      {/* Top Operator Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-base-200/80 p-3 rounded-xl border border-base-300">
+        <div>
+          <h2 className="m-0 text-lg font-bold">{event.name}</h2>
+          <p className="m-0 text-xs opacity-75">
+            {statusNote} • Camera: {cameraResolution || 'Connecting...'} • Captures:{' '}
+            {captures.length}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-1 text-xs">
+            <span>Loop Dwell (s):</span>
+            <input
+              type="number"
+              min={3}
+              max={60}
+              className="input input-bordered input-xs w-16"
+              value={event.idleLoopIntervalSec}
+              onChange={(e) => handleIdleIntervalChange(Number(e.target.value) || 10)}
+            />
+          </label>
+
+          <button
+            type="button"
+            className={cls('btn btn-xs', stage === 'standby' ? 'btn-warning' : 'btn-outline')}
+            disabled={stage !== 'idle' && stage !== 'standby'}
+            onClick={() => setStage((s) => (s === 'standby' ? 'idle' : 'standby'))}
+          >
+            {stage === 'standby' ? 'Resume Loop' : 'Standby'}
+          </button>
+
+          <button
+            type="button"
+            className={cls('btn btn-xs', showSafeGuides ? 'btn-info' : 'btn-ghost')}
+            onClick={() => setShowSafeGuides((v) => !v)}
+          >
+            16:9 / 9:16 Guides
+          </button>
+
+          <button type="button" className="btn btn-xs btn-ghost" onClick={onExit}>
+            ← Exit Booth
+          </button>
+        </div>
+      </div>
+
+      {/* Folder Permission Banner if needed */}
+      {!folderGranted && (
+        <div className="alert alert-warning py-2 text-sm flex justify-between">
+          <span>Local disk write permission needs confirmation before capturing.</span>
+          <button
+            type="button"
+            className="btn btn-xs btn-warning"
+            onClick={async () => {
+              const ok = await verifyDirectoryPermission(event.dirHandle, true);
+              setFolderGranted(ok);
+              if (ok) hydrateLoopQueue();
+            }}
+          >
+            Authorize Folder
+          </button>
+        </div>
+      )}
+
+      {/* Live 4K30 Camera Viewport + Safe-Zone Reticle */}
+      <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden shadow-lg border border-base-300">
+        <video ref={videoRef} muted playsInline className="w-full h-full object-contain" />
+
+        {/* Framing Guides Overlay */}
+        {showSafeGuides && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            {/* Outer 16:9 Landscape Safe Margin */}
+            <div className="w-[88%] h-[88%] border-2 border-sky-400/70 rounded relative">
+              <span className="absolute top-1 left-2 text-[10px] font-mono bg-black/60 text-sky-300 px-1.5 py-0.5 rounded">
+                16:9 LANDSCAPE SAFE (16&quot; LKG)
+              </span>
+            </div>
+            {/* Inner 9:16 Portrait Center-Safe Guide */}
+            <div className="absolute h-[88%] aspect-[9/16] border border-dashed border-amber-400/80 flex items-end justify-center pb-1">
+              <span className="text-[10px] font-mono bg-black/60 text-amber-300 px-1.5 py-0.5 rounded">
+                9:16 GO / PORTRAIT SAFE
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Standby Indicator */}
+        {stage === 'standby' && (
+          <div className="pointer-events-none absolute top-3 right-3">
+            <span className="badge badge-warning font-semibold">
+              STANDBY ({(event.standbyMode ?? 'logo') === 'logo' ? '3D Logo' : 'Black Screen'})
+            </span>
+          </div>
+        )}
+
+        {/* Countdown / Active Capture Overlay */}
+        {stage === 'countdown' && (
+          <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center text-white">
+            <span className="text-7xl font-black tracking-tight animate-pulse">{countdown}</span>
+            <span className="text-sm uppercase tracking-widest mt-2 text-sky-300">
+              Look at the camera
+            </span>
+          </div>
+        )}
+
+        {stage === 'capturing' && (
+          <div className="absolute inset-0 bg-sky-950/35 flex flex-col items-center justify-center text-white">
+            <span className="badge badge-error badge-lg gap-2 animate-pulse">
+              ● RECORDING RAIL PASS ({captureElapsedSec.toFixed(1)}s /{' '}
+              {event.passDurationSec.toFixed(1)}s)
+            </span>
+          </div>
+        )}
+
+        {stage === 'processing' && (
+          <div className="absolute inset-0 bg-purple-950/65 flex flex-col items-center justify-center text-white">
+            <span className="loading loading-spinner loading-lg text-purple-300" />
+            <span className="mt-3 font-semibold">Stitching 3D Quilt &amp; Archiving...</span>
+          </div>
+        )}
+      </div>
+
+      {/* Spotlight Recovery Bar OR Primary Capture Trigger */}
+      {stage === 'spotlight' && spotlightCapture ? (
+        <div className="p-4 rounded-xl bg-success/15 border border-success flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-bold text-success">
+              Spotlight Live on 16&quot; Display — Capture #
+              {String(spotlightCapture.sequenceNumber).padStart(3, '0')} ({spotlightRemainingSec}s)
+            </div>
+            <div className="text-xs opacity-80">
+              Saved {spotlightCapture.rawVideoFileName} + {spotlightCapture.quiltFileName}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-sm btn-warning"
+              onClick={handleCancelAndEdit}
+            >
+              Cancel &amp; Edit
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-error btn-outline"
+              onClick={handleCancelAndDiscard}
+            >
+              Cancel &amp; Discard
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <button
+            type="button"
+            className="btn btn-primary btn-lg flex-1 min-w-[240px]"
+            disabled={(stage !== 'idle' && stage !== 'standby') || !cameraReady || !folderGranted}
+            onClick={triggerCaptureSequence}
+          >
+            {stage === 'idle' || stage === 'standby'
+              ? '📸 Capture Hologram (Spacebar)'
+              : 'Capture in Progress...'}
+          </button>
+
+          {captures.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-outline"
+              disabled={stage !== 'idle' && stage !== 'standby'}
+              onClick={() => onEditCapture(captures[captures.length - 1])}
+            >
+              Review / Re-Edit Last (#
+              {String(captures[captures.length - 1].sequenceNumber).padStart(3, '0')})
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
