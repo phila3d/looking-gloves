@@ -57,10 +57,10 @@ export const LightFieldCropEditor: ((
   };
 
   useEffect(() => {
-    if (frames?.length && activated) {
+    if (frames?.length && activated && !hideConfirmButton) {
       scrollToBottom();
     }
-  }, [frames, activated]);
+  }, [frames, activated, hideConfirmButton]);
 
   useEffect(() => {
     // Only reset cropRegion when the user changes the target ratio, not on initial mount
@@ -73,61 +73,66 @@ export const LightFieldCropEditor: ((
   if (!activated) return null;
 
   return (
-    <div className="w-full max-w-3xl flex flex-col items-start gap-4">
-      <h2>Crop</h2>
-      <p>Drag the handles below to crop</p>
+    <div className="w-full max-w-3xl flex flex-col items-start gap-2">
+      {!hideConfirmButton && (
+        <h2 className="!my-0 text-lg font-bold">Crop</h2>
+      )}
 
-      {/* Aspect ratio selector + optional custom W:H inputs */}
-      <div className="flex flex-wrap items-center gap-2 my-2 text-sm text-gray-800 dark:text-gray-200">
-        <label className="font-medium">Aspect Ratio:</label>
-        <select
-          value={aspectPreset}
-          onChange={(e) => setAspectPreset(e.target.value)}
-          className="bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border border-gray-300 dark:border-gray-600 rounded-md px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500"
-        >
-          <option value="native">Original (Video Aspect Ratio)</option>
-          <option value="16:9">16:9 (Looking Glass 16&quot; / Widescreen)</option>
-          <option value="3:4">3:4 (Looking Glass Portrait)</option>
-          <option value="9:16">9:16 (Looking Glass Go)</option>
-          <option value="4:3">4:3</option>
-          <option value="1:1">1:1 (Square)</option>
-          <option value="custom">Custom (W : H)</option>
-        </select>
+      {/* Aspect ratio selector + optional custom W:H inputs + compact hint */}
+      <div className="w-full flex flex-wrap items-center justify-between gap-2 text-sm text-gray-800 dark:text-gray-200">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="font-medium text-xs">Aspect Ratio:</label>
+          <select
+            value={aspectPreset}
+            onChange={(e) => setAspectPreset(e.target.value)}
+            className="bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border border-gray-300 dark:border-gray-600 rounded-md px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+          >
+            <option value="native">Original (Video Aspect Ratio)</option>
+            <option value="16:9">16:9 (Looking Glass 16&quot; / Widescreen)</option>
+            <option value="3:4">3:4 (Looking Glass Portrait)</option>
+            <option value="9:16">9:16 (Looking Glass Go)</option>
+            <option value="4:3">4:3</option>
+            <option value="1:1">1:1 (Square)</option>
+            <option value="custom">Custom (W : H)</option>
+          </select>
 
-        {aspectPreset === 'custom' && (
-          <div className="flex items-center gap-1.5">
-            <input
-              type="number"
-              min="0.1"
-              step="any"
-              aria-label="Custom aspect width"
-              value={customW}
-              onChange={(e) => setCustomW(e.target.value)}
-              className="w-20 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border border-gray-300 dark:border-gray-600 rounded-md px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-            <span className="font-semibold">:</span>
-            <input
-              type="number"
-              min="0.1"
-              step="any"
-              aria-label="Custom aspect height"
-              value={customH}
-              onChange={(e) => setCustomH(e.target.value)}
-              className="w-20 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border border-gray-300 dark:border-gray-600 rounded-md px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-            <button
-              type="button"
-              title="Swap width and height"
-              onClick={() => {
-                setCustomW(customH);
-                setCustomH(customW);
-              }}
-              className="px-2 py-1.5 rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-medium"
-            >
-              ⇄
-            </button>
-          </div>
-        )}
+          {aspectPreset === 'custom' && (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min="0.1"
+                step="any"
+                aria-label="Custom aspect width"
+                value={customW}
+                onChange={(e) => setCustomW(e.target.value)}
+                className="w-16 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border border-gray-300 dark:border-gray-600 rounded-md px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <span className="font-semibold">:</span>
+              <input
+                type="number"
+                min="0.1"
+                step="any"
+                aria-label="Custom aspect height"
+                value={customH}
+                onChange={(e) => setCustomH(e.target.value)}
+                className="w-16 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border border-gray-300 dark:border-gray-600 rounded-md px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <button
+                type="button"
+                title="Swap width and height"
+                onClick={() => {
+                  setCustomW(customH);
+                  setCustomH(customW);
+                }}
+                className="px-2 py-1 rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-medium"
+              >
+                ⇄
+              </button>
+            </div>
+          )}
+        </div>
+
+        <span className="text-xs opacity-60">Drag handles to crop</span>
       </div>
 
       <div className="w-full relative [&_.ReactCrop]:w-full [&_.ReactCrop]:block [&_canvas]:w-full [&_canvas]:h-full [&_canvas]:block">
