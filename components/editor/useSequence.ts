@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useCallback, useEffect } from 'react';
 import { Crop } from 'react-image-crop';
 import { atom, useRecoilState } from 'recoil';
 
@@ -42,14 +42,14 @@ export const useSequence = () => {
   const [range, setRange] = useRecoilState(rangeAtom);
   const [cropRegion, setCropRegion] = useRecoilState(cropRegionAtom);
 
-  const reset = () => {
+const reset = useCallback(() => {
     setSourceFrames(undefined);
     setFrames(undefined);
     setFocus(0);
     setEnforceOrder(false);
     setRange(undefined);
     setCropRegion(undefined);
-  };
+  }, [setSourceFrames, setFrames, setFocus, setEnforceOrder, setRange, setCropRegion]);
 
   const setFocusValue = (value: number) => {
     if (!enforceOrder) {

@@ -157,12 +157,13 @@ export const MyEventsList: FC<MyEventsListProps> = ({
                     </span>
                     <span>•</span>
                     <span>
-                      Loop: <strong>{config.idleLoopIntervalSec}s</strong> | Spotlight:{' '}
+                      Loop: <strong>{config.idleLoopIntervalSec}s</strong> | Sweep:{' '}
+                      <strong>{config.passDurationSec}s</strong> | Spotlight:{' '}
                       <strong>{config.spotlightDurationSec}s</strong>
                     </span>
                     <span>•</span>
                     <span>
-                      Trim: <strong>{config.autoTrim ? 'Auto' : 'Manual'}</strong> | Focus:{' '}
+                      Capture: <strong>{config.autoTrim ? 'Auto' : 'Manual'}</strong> | Focus:{' '}
                       <strong>{config.lockConvergence ? 'Locked' : 'Manual'}</strong>
                     </span>
                   </div>

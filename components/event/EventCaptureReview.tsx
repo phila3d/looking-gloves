@@ -1,21 +1,27 @@
 import { PrivacyType } from '@lookingglass/blocks.js';
 import cls from 'classnames';
-import React, { FC, useCallback, useEffect, useState } from 'react';
+import React, { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'react-toastify';
 
 import useBlocksAPI from '@/components/blocks/useBlocksAPI';
 import { useSequence } from '@/components/editor/useSequence';
 import { LightFieldCropEditor } from '@/components/processors/LightFieldCropEditor';
 import { LightFieldFocusEditor } from '@/components/processors/LightFieldFocusEditor';
-import { VideoFramesExtractor } from '@/components/processors/VideoFramesExtractor';
+import {
+  VideoFramesExtractor,
+  VideoFramesExtractorHandle,
+} from '@/components/processors/VideoFramesExtractor';
+import { addHologramToPlaylist } from '@/utils/blocksPlaylist';
 import { canvasToBlob, drawBlobToCanvas } from '@/utils/canvas';
 import { COLS } from '@/utils/constant';
 import {
+  buildBlocksMetadata,
   EventCaptureRecord,
   EventConfig,
   listCapturesForEvent,
   patchCapture,
   readFileFromEventDir,
+  syncGuestbookJsonToEventDir,
   verifyDirectoryPermission,
   writeBlobToEventDir,
 } from '@/utils/eventDb';
@@ -24,6 +30,7 @@ import {
   buildQuiltCanvas,
   buildStatusSplashQuilt,
   canvasToPngBlob,
+  getQuiltTileAspect,
 } from '@/utils/quiltBuilder';
 
 export interface EventCaptureReviewProps {
@@ -40,7 +47,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   const { blocksClient, loggedIn } = useBlocksAPI();
   const {
     frames,
-    setFrames,
     focus,
     setFocus,
     cropRegion,
@@ -57,13 +63,43 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   const [rawVideoFile, setRawVideoFile] = useState<File | null>(null);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const [activeDisplayId, setActiveDisplayId] = useState<string | null>(null);
+  const [uploadingCaptureId, setUploadingCaptureId] = useState<string | null>(null);
+
+  // Minimized when arriving directly from a live capture; maximized when arriving from Event screen
+  const [isFilmstripCollapsed, setIsFilmstripCollapsed] = useState<boolean>(
+    Boolean(initialCapture)
+  );
 
   const [reverseOrder, setReverseOrder] = useState<boolean>(
     initialCapture?.reverseViewOrder ?? event.reverseViewOrder
   );
   const [editorStep, setEditorStep] = useState<'trim' | 'focus' | 'crop'>('trim');
   const [loadingVideo, setLoadingVideo] = useState<boolean>(false);
+  const [previewing, setPreviewing] = useState<boolean>(false);
+  const [isPreviewOnDisplay, setIsPreviewOnDisplay] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
+  const [savingNotes, setSavingNotes] = useState<boolean>(false);
+
+  // Per-capture guest metadata & local follow-up notes
+  const [blocksTitleAppend, setBlocksTitleAppend] = useState<string>(
+    initialCapture?.blocksTitleAppend || ''
+  );
+  const [blocksDescription, setBlocksDescription] = useState<string>(
+    initialCapture?.blocksDescription || ''
+  );
+  const [privateNotes, setPrivateNotes] = useState<string>(
+    initialCapture?.privateNotes || ''
+  );
+  const [sendToBlocks, setSendToBlocks] = useState<boolean>(() =>
+    Boolean(
+      loggedIn &&
+        event.autoUploadToBlocks !== false &&
+        initialCapture?.blocksSyncStatus !== 'synced'
+    )
+  );
+
+  const hydratedInitialIdRef = useRef<string | null>(null);
+  const extractorRef = useRef<VideoFramesExtractorHandle | null>(null);
 
   const loadCaptures = useCallback(async () => {
     const ok = await verifyDirectoryPermission(event.dirHandle, true);
@@ -86,10 +122,18 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
   useEffect(() => {
     loadCaptures();
+  }, [loadCaptures]);
+
+  useEffect(() => {
     return () => {
       reset();
     };
-  }, [loadCaptures, reset]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    setIsPreviewOnDisplay(false);
+  }, [focus, cropRegion, reverseOrder]);
 
   // Load the saved raw video file so Step 1 opens the live VideoFramesExtractor trim preview
   const openCaptureForEdit = useCallback(
@@ -99,16 +143,28 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         return;
       }
 
+      reset();
       setLoadingVideo(true);
       setActiveDisplayId(null);
+      setIsPreviewOnDisplay(false);
       setSelectedCapture(capture);
       setReverseOrder(capture.reverseViewOrder);
+      setBlocksTitleAppend(capture.blocksTitleAppend || '');
+      setBlocksDescription(capture.blocksDescription || '');
+      setPrivateNotes(capture.privateNotes || '');
+      setSendToBlocks(
+        Boolean(
+          loggedIn &&
+            event.autoUploadToBlocks !== false &&
+            capture.blocksSyncStatus !== 'synced'
+        )
+      );
       setEditorStep('trim');
       setEnforceOrder(true);
       setFocus(capture.convergenceOffset || 0);
-      setCropRegion(event.cropRegion);
+      setCropRegion(capture.cropRegion || event.cropRegion);
 
-      // Show "Processing hologram..." on the 16" display while re-editing
+      // Show "Processing hologram..." on the 16" display while loading editor
       const splash = buildStatusSplashQuilt('Processing hologram...', 'Adjusting timing & depth', {
         viewCount: capture.viewCount,
         aspectRatio: capture.aspectRatio,
@@ -127,137 +183,18 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         setLoadingVideo(false);
       }
     },
-    [event, setEnforceOrder, setFocus, setCropRegion]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [event, loggedIn]
   );
 
   useEffect(() => {
-    if (initialCapture) {
+    if (initialCapture && hydratedInitialIdRef.current !== initialCapture.id) {
+      hydratedInitialIdRef.current = initialCapture.id;
+      setIsFilmstripCollapsed(true);
       openCaptureForEdit(initialCapture);
     }
   }, [initialCapture, openCaptureForEdit]);
 
-  // Hide a bad take from the UI and 16" loop while keeping the raw video & Quilt files on disk
-  const handleToggleDiscard = async (capture: EventCaptureRecord) => {
-    const isCurrentlyDiscarded = capture.status === 'discarded';
-    const nextStatus = isCurrentlyDiscarded ? 'active' : 'discarded';
-
-    await patchCapture(capture.id, { status: nextStatus });
-
-    if (!isCurrentlyDiscarded && selectedCapture?.id === capture.id) {
-      setSelectedCapture(undefined);
-      setRawVideoFile(null);
-    }
-
-    if (!isCurrentlyDiscarded && activeDisplayId === capture.id) {
-      await holoplayClient.clearDisplay({ silent: true });
-      setActiveDisplayId(null);
-    }
-
-    const seqLabel = String(capture.sequenceNumber).padStart(3, '0');
-    if (isCurrentlyDiscarded) {
-      toast.success(`Restored #${seqLabel} to event view`);
-    } else {
-      toast.info(`Hid #${seqLabel} from view (files kept on disk)`);
-    }
-
-    await loadCaptures();
-  };
-
-  // Called when VideoFramesExtractor finishes extracting trimmed frames
-  const handleTrimDone = () => {
-    if (reverseOrder && frames?.length) {
-      setFrames([...frames].reverse());
-    }
-    setEditorStep('focus');
-  };
-
-  const handleSaveAndRepush = async () => {
-    if (!selectedCapture || !frames?.length || !event.dirHandle) return;
-    setSaving(true);
-
-    try {
-      const quiltCanvas = buildQuiltCanvas(frames, {
-        focus,
-        cropRegion,
-        reverseOrder: false, // Already applied on trim / toggle
-        targetAspectRatio: selectedCapture.aspectRatio,
-      });
-
-      const pngBlob = await canvasToPngBlob(quiltCanvas);
-      await writeBlobToEventDir(event.dirHandle, selectedCapture.quiltFileName, pngBlob);
-
-      const updated = await patchCapture(selectedCapture.id, {
-        convergenceOffset: focus,
-        reverseViewOrder: reverseOrder,
-        blocksSyncStatus: loggedIn ? 'syncing' : selectedCapture.blocksSyncStatus,
-        blocksError: loggedIn ? undefined : selectedCapture.blocksError,
-      });
-
-      // Push immediately to 16" Looking Glass
-      await holoplayClient.showQuiltImage(quiltCanvas, frames.length, { silent: true });
-      setActiveDisplayId(selectedCapture.id);
-
-      // Refresh thumbnail
-      setThumbnails((prev) => ({
-        ...prev,
-        [selectedCapture.id]: URL.createObjectURL(pngBlob),
-      }));
-
-      // Re-upload updated Quilt to Blocks if logged in
-      if (loggedIn && blocksClient && updated) {
-        try {
-          const jpegBlob = await canvasToBlob(quiltCanvas, 0.92);
-          const file = new File([jpegBlob], selectedCapture.quiltFileName.replace(/\.png$/, '.jpg'), {
-            type: 'image/jpeg',
-          });
-          const rows = Math.ceil(frames.length / COLS);
-          const seqLabel = String(selectedCapture.sequenceNumber).padStart(3, '0');
-          const hologram = await blocksClient.uploadAndCreateQuiltHologram(file, {
-            isPublished: true,
-            privacy: PrivacyType.Unlisted,
-            title: `${event.name} #${seqLabel} (Edited)`,
-            description: `Edited hologram from ${event.name}`,
-            aspectRatio: selectedCapture.aspectRatio,
-            quiltCols: COLS,
-            quiltRows: rows,
-            quiltTileCount: frames.length,
-          });
-// Attach to selected event playlist if supported by the SDK instance
- if (event.blocksPlaylistId && hologram?.id) {
-            const clientWithPlaylist = blocksClient as unknown as {
-              addHologramToPlaylist?: (playlistId: string, hologramId: string) => Promise<unknown>;
-            };
-            await clientWithPlaylist.addHologramToPlaylist?.(event.blocksPlaylistId, String(hologram.id));
-          }
-
-          await patchCapture(selectedCapture.id, {
-            blocksSyncStatus: 'synced',
-            blocksHologramId: hologram?.id != null ? String(hologram.id) : undefined,
-            blocksPermalink: hologram?.permalink,
-            blocksError: undefined,
-          });
-        } catch (syncErr) {
-          console.error('Blocks re-upload failed:', syncErr);
-          await patchCapture(selectedCapture.id, {
-            blocksSyncStatus: 'error',
-            blocksError: syncErr instanceof Error ? syncErr.message : 'Blocks upload failed',
-          });
-        }
-      }
-
-      toast.success(
-        `Saved & pushed Capture #${String(selectedCapture.sequenceNumber).padStart(3, '0')} to 16" display`
-      );
-      await loadCaptures();
-    } catch (err) {
-      console.error('Re-edit save failed:', err);
-      toast.error('Failed to save edited Quilt.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Toggle saved Quilt on/off on the 16-inch Looking Glass
   const handleTogglePushSavedQuilt = async (capture: EventCaptureRecord) => {
     if (!event.dirHandle) return;
 
@@ -279,48 +216,379 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
   };
 
+  // 1-click upload for pending/failed captures directly from the filmstrip
+  const handleQuickUploadCapture = async (capture: EventCaptureRecord) => {
+    if (!event.dirHandle) {
+      toast.error('Event folder handle missing.');
+      return;
+    }
+    if (!loggedIn || !blocksClient) {
+      toast.warn('Log in to Blocks first to upload.');
+      return;
+    }
+
+    setUploadingCaptureId(capture.id);
+    try {
+      const quiltFile = await readFileFromEventDir(event.dirHandle, capture.quiltFileName);
+      const quiltCanvas = await drawBlobToCanvas(quiltFile);
+      const jpegBlob = await canvasToBlob(quiltCanvas, 'image/jpeg', 0.92);
+      const jpegFile = new File(
+        [jpegBlob],
+        capture.quiltFileName.replace(/\.png$/i, '.jpg'),
+        { type: 'image/jpeg' }
+      );
+
+      const { title, description } = buildBlocksMetadata(
+        event.name,
+        capture.sequenceNumber,
+        capture
+      );
+
+      const rows = Math.ceil(capture.viewCount / COLS);
+      const created = await blocksClient.uploadAndCreateQuiltHologram(jpegFile, {
+        isPublished: true,
+        privacy: PrivacyType.Unlisted,
+        title,
+        description,
+        aspectRatio: capture.aspectRatio,
+        quiltCols: COLS,
+        quiltRows: rows,
+        quiltTileCount: capture.viewCount,
+      });
+
+      if (created?.id && event.blocksPlaylistId) {
+        await addHologramToPlaylist(
+          blocksClient,
+          Number(event.blocksPlaylistId),
+          Number(created.id)
+        );
+      }
+
+      await patchCapture(capture.id, {
+        blocksSyncStatus: 'synced',
+        blocksHologramId: created?.id ? String(created.id) : undefined,
+        blocksPermalink: created?.permalink,
+        blocksError: undefined,
+      });
+      await syncGuestbookJsonToEventDir(event);
+      await loadCaptures();
+      toast.success(`Uploaded #${String(capture.sequenceNumber).padStart(3, '0')} to Blocks!`);
+    } catch (err) {
+      console.error('Quick Blocks upload failed:', err);
+      await patchCapture(capture.id, {
+        blocksSyncStatus: 'error',
+        blocksError: err instanceof Error ? err.message : 'Blocks upload failed',
+      });
+      await loadCaptures();
+      toast.error('Failed to upload capture to Blocks.');
+    } finally {
+      setUploadingCaptureId(null);
+    }
+  };
+
+  // Hide a bad take from the UI and 16" loop while keeping the raw video & Quilt files on disk
+  const handleToggleDiscard = async (capture: EventCaptureRecord) => {
+    const isCurrentlyDiscarded = capture.status === 'discarded';
+    const nextStatus = isCurrentlyDiscarded ? 'active' : 'discarded';
+
+    await patchCapture(capture.id, { status: nextStatus });
+    await syncGuestbookJsonToEventDir(event);
+
+    if (!isCurrentlyDiscarded && selectedCapture?.id === capture.id) {
+      setSelectedCapture(undefined);
+      setRawVideoFile(null);
+    }
+
+    if (!isCurrentlyDiscarded && activeDisplayId === capture.id) {
+      await holoplayClient.clearDisplay({ silent: true });
+      setActiveDisplayId(null);
+    }
+
+    const seqLabel = String(capture.sequenceNumber).padStart(3, '0');
+    if (isCurrentlyDiscarded) {
+      toast.success(`Restored #${seqLabel} to event view`);
+    } else {
+      toast.info(`Hid #${seqLabel} from view (files kept on disk)`);
+    }
+
+    await loadCaptures();
+  };
+
+  // Called when VideoFramesExtractor green checkmark finishes extracting trimmed frames
+  const handleTrimDone = () => {
+    setIsPreviewOnDisplay(false);
+    setEditorStep('focus');
+  };
+
+  // Helper to resolve the active frame list (extracting current Trim range if not yet extracted)
+  const getWorkingFrames = async (): Promise<HTMLCanvasElement[] | null> => {
+    if (extractorRef.current) {
+      const extracted = await extractorRef.current.ensureExtracted();
+      if (extracted && extracted.length > 0) {
+        return extracted;
+      }
+    }
+    return frames && frames.length > 0 ? frames : null;
+  };
+
+  // Save only the 3 note/metadata fields locally without re-rendering or re-uploading
+  const handleSaveNotesOnly = async () => {
+    if (!selectedCapture) return;
+    setSavingNotes(true);
+    try {
+      const trimmedTitleAppend = blocksTitleAppend.trim() || undefined;
+      const trimmedDescription = blocksDescription.trim() || undefined;
+      const trimmedPrivateNotes = privateNotes.trim() || undefined;
+
+      const updated = await patchCapture(selectedCapture.id, {
+        blocksTitleAppend: trimmedTitleAppend,
+        blocksDescription: trimmedDescription,
+        privateNotes: trimmedPrivateNotes,
+      });
+      if (updated) {
+        setSelectedCapture(updated);
+      }
+      await syncGuestbookJsonToEventDir(event);
+      await loadCaptures();
+      toast.success(
+        `Saved notes locally for #${String(selectedCapture.sequenceNumber).padStart(3, '0')}`
+      );
+    } finally {
+      setSavingNotes(false);
+    }
+  };
+
+  // Button 1: Toggle Preview on 16" display WITHOUT saving to disk or leaving the editor
+  const handlePreviewOnDisplay = async () => {
+    if (!selectedCapture) return;
+
+    if (isPreviewOnDisplay) {
+      await holoplayClient.clearDisplay({ silent: true });
+      setIsPreviewOnDisplay(false);
+      toast.info('Cleared preview from 16" display');
+      return;
+    }
+
+    setPreviewing(true);
+    try {
+      const workingFrames = await getWorkingFrames();
+      if (!workingFrames || workingFrames.length === 0) {
+        toast.warn('Wait for video metadata to load before previewing.');
+        return;
+      }
+
+      const quiltCanvas = buildQuiltCanvas(workingFrames, {
+        focus,
+        cropRegion,
+        reverseOrder,
+        targetAspectRatio: event.aspectRatio,
+      });
+
+      await holoplayClient.showQuiltImage(quiltCanvas, workingFrames.length, { silent: false });
+      setIsPreviewOnDisplay(true);
+      toast.success('Previewing current edit on 16" display (not saved yet)');
+    } catch (err) {
+      console.error('Preview failed:', err);
+      toast.error('Failed to build preview Quilt.');
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  // Button 2: Finalize, write PNG to disk, push to 16" display, optionally upload to Blocks, and exit Review
+  const handleFinalizeAndDisplay = async () => {
+    if (!selectedCapture || !event.dirHandle) return;
+    setSaving(true);
+    try {
+      const workingFrames = await getWorkingFrames();
+      if (!workingFrames || workingFrames.length === 0) {
+        toast.warn('No frames extracted yet.');
+        return;
+      }
+
+      const effectiveAspect = getQuiltTileAspect(
+        workingFrames[0],
+        cropRegion,
+        event.aspectRatio
+      );
+
+      const quiltCanvas = buildQuiltCanvas(workingFrames, {
+        focus,
+        cropRegion,
+        reverseOrder,
+        targetAspectRatio: event.aspectRatio,
+      });
+
+      const quiltBlob = await canvasToPngBlob(quiltCanvas);
+      await writeBlobToEventDir(event.dirHandle, selectedCapture.quiltFileName, quiltBlob);
+
+      // Push finalized Quilt immediately to the 16" display
+      await holoplayClient.showQuiltImage(quiltCanvas, workingFrames.length, { silent: true });
+
+      const trimmedTitleAppend = blocksTitleAppend.trim() || undefined;
+      const trimmedDescription = blocksDescription.trim() || undefined;
+      const trimmedPrivateNotes = privateNotes.trim() || undefined;
+
+      const updated: Partial<EventCaptureRecord> = {
+        status: 'active',
+        convergenceOffset: focus,
+        cropRegion,
+        reverseViewOrder: reverseOrder,
+        viewCount: workingFrames.length,
+        aspectRatio: effectiveAspect,
+        blocksTitleAppend: trimmedTitleAppend,
+        blocksDescription: trimmedDescription,
+        privateNotes: trimmedPrivateNotes,
+      };
+
+      // Upload updated Quilt to Blocks only if Send to Blocks & Playlist is checked
+      if (sendToBlocks) {
+        if (!loggedIn || !blocksClient) {
+          updated.blocksSyncStatus = 'error';
+          updated.blocksError = 'Not logged in to Blocks when finalized';
+        } else {
+          try {
+            const jpegBlob = await canvasToBlob(quiltCanvas, 'image/jpeg', 0.92);
+            const jpegFile = new File(
+              [jpegBlob],
+              selectedCapture.quiltFileName.replace(/\.png$/i, '.jpg'),
+              { type: 'image/jpeg' }
+            );
+            const { title, description } = buildBlocksMetadata(
+              event.name,
+              selectedCapture.sequenceNumber,
+              {
+                blocksTitleAppend: trimmedTitleAppend,
+                blocksDescription: trimmedDescription,
+              }
+            );
+            const rows = Math.ceil(workingFrames.length / COLS);
+            const created = await blocksClient.uploadAndCreateQuiltHologram(jpegFile, {
+              isPublished: true,
+              privacy: PrivacyType.Unlisted,
+              title,
+              description,
+              aspectRatio: effectiveAspect,
+              quiltCols: COLS,
+              quiltRows: rows,
+              quiltTileCount: workingFrames.length,
+            });
+            if (created?.id && event.blocksPlaylistId) {
+              await addHologramToPlaylist(
+                blocksClient,
+                Number(event.blocksPlaylistId),
+                Number(created.id)
+              );
+            }
+            updated.blocksSyncStatus = 'synced';
+            updated.blocksHologramId = created?.id ? String(created.id) : undefined;
+            updated.blocksPermalink = created?.permalink;
+            updated.blocksError = undefined;
+          } catch (err) {
+            updated.blocksSyncStatus = 'error';
+            updated.blocksError = err instanceof Error ? err.message : 'Blocks upload failed';
+          }
+        }
+      }
+
+      await patchCapture(selectedCapture.id, updated);
+      await syncGuestbookJsonToEventDir(event);
+      toast.success(
+        sendToBlocks
+          ? `Finalized #${String(selectedCapture.sequenceNumber).padStart(3, '0')}, pushed to 16" display & sent to Blocks!`
+          : `Finalized #${String(selectedCapture.sequenceNumber).padStart(3, '0')} & pushed to 16" display (local only)!`
+      );
+
+      // Exit Review screen
+      onBack();
+    } catch (err) {
+      console.error('Failed to finalize capture:', err);
+      toast.error('Failed to finalize and save Quilt.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const titlePreview = useMemo(() => {
+    if (!selectedCapture) return '';
+    return buildBlocksMetadata(event.name, selectedCapture.sequenceNumber, {
+      blocksTitleAppend,
+      blocksDescription,
+    }).title;
+  }, [selectedCapture, event.name, blocksTitleAppend, blocksDescription]);
+
+  const visibleCaptures = allCaptures.filter((c) =>
+    showDiscarded ? true : c.status !== 'discarded'
+  );
   const discardedCount = allCaptures.filter((c) => c.status === 'discarded').length;
-  const visibleCaptures = showDiscarded
-    ? allCaptures
-    : allCaptures.filter((c) => c.status !== 'discarded');
 
   return (
-    <div className="w-full max-w-5xl flex flex-col gap-6 pb-10">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="m-0">Review &amp; Re-Edit — {event.name}</h2>
-          <p className="m-0 text-xs opacity-75">
-            Select any capture to adjust trim, zero-parallax focus, or crop and push to the 16&quot; display.
-          </p>
+    <div className="w-full max-w-5xl flex flex-col gap-2.5 pb-6">
+      {/* Combined Header + Filmstrip Toggle Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-base-200/80 px-3 py-2 rounded-xl border border-base-300">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <h2 className="m-0 text-base font-bold truncate">
+            Review &amp; Re-Edit — {event.name}
+          </h2>
+          {selectedCapture && (
+            <span
+              title={`Blocks Title: ${titlePreview}`}
+              className="badge badge-primary badge-sm font-mono font-semibold"
+            >
+              #{String(selectedCapture.sequenceNumber).padStart(3, '0')}
+            </span>
+          )}
+          {selectedCapture?.blocksSyncStatus === 'synced' && (
+            <span className="badge badge-success badge-xs">Synced to Blocks</span>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {discardedCount > 0 && (
             <button
               type="button"
-              className={cls('btn btn-xs', showDiscarded ? 'btn-warning' : 'btn-outline')}
-              onClick={() => setShowDiscarded((v) => !v)}
+              className="btn btn-xs btn-ghost"
+              onClick={() => {
+                if (isFilmstripCollapsed) {
+                  setIsFilmstripCollapsed(false);
+                  setShowDiscarded(true);
+                } else {
+                  setShowDiscarded((s) => !s);
+                }
+              }}
             >
-              {showDiscarded ? 'Hide discarded' : `Show hidden (${discardedCount})`}
+              {!isFilmstripCollapsed && showDiscarded
+                ? 'Hide Hidden'
+                : `Hidden (${discardedCount})`}
             </button>
           )}
-          <button type="button" className="btn btn-sm btn-ghost" onClick={onBack}>
+
+          {allCaptures.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-xs btn-outline"
+              onClick={() => setIsFilmstripCollapsed((c) => !c)}
+            >
+              {isFilmstripCollapsed
+                ? `Captures (${visibleCaptures.length}) ▼`
+                : 'Hide Thumbnails ▲'}
+            </button>
+          )}
+
+          <button type="button" className="btn btn-xs btn-ghost" onClick={onBack}>
             ← Back
           </button>
         </div>
       </div>
 
-      {/* Capture Filmstrip */}
-      {visibleCaptures.length === 0 ? (
-        <div className="p-8 text-center rounded-xl bg-base-200/60 border border-base-300 text-sm opacity-75">
-          No active captures found for this event yet.
-        </div>
-      ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+      {/* Expandable Capture Filmstrip Grid */}
+      {allCaptures.length > 0 && !isFilmstripCollapsed && (
+        <div className="bg-base-200/70 rounded-xl border border-base-300 p-3 grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
           {visibleCaptures.map((cap) => {
             const isSelected = selectedCapture?.id === cap.id;
-            const isDiscarded = cap.status === 'discarded';
             const isOnDisplay = activeDisplayId === cap.id;
+            const isDiscarded = cap.status === 'discarded';
+            const isUploading = uploadingCaptureId === cap.id;
             const syncErrorDetail =
               cap.blocksError ||
               (cap.blocksSyncStatus === 'error'
@@ -331,55 +599,63 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
               <div
                 key={cap.id}
                 className={cls(
-                  'card bg-base-200 border p-2 flex flex-col gap-2 relative',
+                  'relative rounded-lg border p-2 flex flex-col gap-1.5 bg-base-100 transition-all',
                   isSelected ? 'border-primary ring-2 ring-primary/40' : 'border-base-300',
-                  isDiscarded && 'opacity-60'
+                  isDiscarded && 'opacity-50'
                 )}
               >
-                <div className="aspect-video bg-black rounded overflow-hidden relative">
-                  {thumbnails[cap.id] && (
+                <button
+                  type="button"
+                  title={isDiscarded ? 'Restore capture' : 'Hide from event view'}
+                  className="btn btn-circle btn-xs btn-ghost absolute top-1 right-1 z-10 bg-base-100/80"
+                  onClick={() => handleToggleDiscard(cap)}
+                >
+                  {isDiscarded ? '↺' : '✕'}
+                </button>
+
+                <div
+                  className="aspect-video bg-black rounded overflow-hidden cursor-pointer"
+                  onClick={() => openCaptureForEdit(cap)}
+                >
+                  {thumbnails[cap.id] ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
                       src={thumbnails[cap.id]}
-                      alt={cap.quiltFileName}
+                      alt={`Capture #${cap.sequenceNumber}`}
                       className="w-full h-full object-cover"
                     />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-[10px] opacity-60">
+                      #{String(cap.sequenceNumber).padStart(3, '0')}
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className={cls(
-                      'btn btn-xs btn-circle absolute top-1 right-1',
-                      isDiscarded ? 'btn-success' : 'btn-neutral bg-black/70 border-none text-white'
-                    )}
-                    title={isDiscarded ? 'Restore capture' : 'Hide capture (keep files on disk)'}
-                    onClick={() => handleToggleDiscard(cap)}
-                  >
-                    {isDiscarded ? '↺' : '✕'}
-                  </button>
                 </div>
 
                 <div className="flex items-center justify-between text-xs font-semibold">
-                  <span>
-                    #{String(cap.sequenceNumber).padStart(3, '0')}
-                    {isDiscarded ? ' (hidden)' : ''}
-                  </span>
+                  <span>#{String(cap.sequenceNumber).padStart(3, '0')}</span>
                   <span
                     title={syncErrorDetail}
                     className={cls('badge badge-xs', {
                       'badge-error': cap.blocksSyncStatus === 'error',
                       'badge-success': cap.blocksSyncStatus === 'synced',
-                      'badge-warning': cap.blocksSyncStatus === 'syncing',
+                      'badge-warning': cap.status === 'pending',
                     })}
                   >
-                    {cap.blocksSyncStatus}
+                    {cap.status === 'pending' ? 'draft' : cap.blocksSyncStatus}
                   </span>
                 </div>
+
+                {(cap.blocksTitleAppend || cap.privateNotes) && (
+                  <p className="m-0 text-[11px] opacity-75 truncate">
+                    {cap.blocksTitleAppend || `🔒 ${cap.privateNotes}`}
+                  </p>
+                )}
 
                 {syncErrorDetail && (
                   <p className="m-0 text-[11px] text-error leading-tight">{syncErrorDetail}</p>
                 )}
 
-                <div className="flex gap-1 mt-auto">
+                <div className="flex gap-1">
                   <button
                     type="button"
                     className="btn btn-xs btn-primary flex-1"
@@ -387,10 +663,23 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                   >
                     Re-edit
                   </button>
+                  {cap.blocksSyncStatus !== 'synced' && (
+                    <button
+                      type="button"
+                      className={cls('btn btn-xs btn-accent btn-outline', {
+                        loading: isUploading,
+                      })}
+                      disabled={isUploading}
+                      title="Upload to Blocks & Playlist now"
+                      onClick={() => handleQuickUploadCapture(cap)}
+                    >
+                      ☁
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={cls('btn btn-xs btn-info', { 'btn-outline': !isOnDisplay })}
-                    title={isOnDisplay ? 'Clear 16" display' : 'Show on 16" display'}
+                    title={isOnDisplay ? 'Remove from 16" display' : 'Show on 16" display'}
                     onClick={() => handleTogglePushSavedQuilt(cap)}
                   >
                     {isOnDisplay ? '16" ×' : '16"'}
@@ -402,29 +691,72 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         </div>
       )}
 
-      {/* Full /video-parity Trim -> Focus -> Crop Pipeline */}
+      {/* Active Editor Workspace */}
       {selectedCapture && (
-        <div className="p-5 rounded-xl bg-base-200/80 border border-base-300 flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="m-0">
-              Editing Capture #{String(selectedCapture.sequenceNumber).padStart(3, '0')}
-            </h3>
+        <div className="p-3 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-2.5">
+          {/* Compact Single-Row Metadata & Notes Strip */}
+          <div className="bg-base-100/90 px-2.5 py-2 rounded-lg border border-base-300 grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+            <label className="form-control md:col-span-3" title={`Full title: ${titlePreview}`}>
+              <span className="text-[11px] font-semibold leading-tight mb-0.5 truncate">
+                Title Append <span className="opacity-55 font-normal">(Public)</span>
+              </span>
+              <input
+                type="text"
+                className="input input-bordered input-xs h-8 w-full"
+                placeholder="e.g. Jeff & Sarah"
+                value={blocksTitleAppend}
+                onChange={(e) => setBlocksTitleAppend(e.target.value)}
+              />
+            </label>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <label className="form-control md:col-span-4">
+              <span className="text-[11px] font-semibold leading-tight mb-0.5 truncate">
+                Blocks Description <span className="opacity-55 font-normal">(Public)</span>
+              </span>
+              <input
+                type="text"
+                className="input input-bordered input-xs h-8 w-full"
+                placeholder={`Captured at ${event.name}`}
+                value={blocksDescription}
+                onChange={(e) => setBlocksDescription(e.target.value)}
+              />
+            </label>
+
+            <label className="form-control md:col-span-3">
+              <span className="text-[11px] font-semibold leading-tight mb-0.5 truncate">
+                Private Notes <span className="text-warning font-normal">(Local)</span>
+              </span>
+              <input
+                type="text"
+                className="input input-bordered input-xs h-8 w-full"
+                placeholder="e.g. jeff@gmail.com"
+                value={privateNotes}
+                onChange={(e) => setPrivateNotes(e.target.value)}
+              />
+            </label>
+
+            <div className="md:col-span-2 flex justify-end">
               <button
                 type="button"
-                className="btn btn-xs btn-outline"
-                onClick={() => {
-                  const nextRev = !reverseOrder;
-                  setReverseOrder(nextRev);
-                  if (frames?.length) {
-                    setFrames([...frames].reverse());
-                  }
-                }}
+                title={
+                  selectedCapture.blocksSyncStatus === 'synced'
+                    ? 'Save notes locally without re-uploading to Blocks'
+                    : 'Save notes locally'
+                }
+                className={cls('btn btn-xs btn-outline h-8 w-full whitespace-nowrap', {
+                  loading: savingNotes,
+                })}
+                disabled={savingNotes || saving}
+                onClick={handleSaveNotesOnly}
               >
-                View Order: {reverseOrder ? 'Reversed' : 'Normal'}
+                Save Notes
               </button>
+            </div>
+          </div>
 
+          {/* Step Switcher + Reverse View Order */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-base-300 pb-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 className={cls('btn btn-xs', editorStep === 'trim' ? 'btn-primary' : 'btn-ghost')}
@@ -446,9 +778,19 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                 disabled={!frames?.length}
                 onClick={() => setEditorStep('crop')}
               >
-                3. Crop Box
+                3. Crop
               </button>
             </div>
+
+            <label className="cursor-pointer flex items-center gap-2 text-xs font-medium">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-xs checkbox-primary"
+                checked={reverseOrder}
+                onChange={(e) => setReverseOrder(e.target.checked)}
+              />
+              <span>Reverse View Order</span>
+            </label>
           </div>
 
           {loadingVideo ? (
@@ -458,6 +800,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
           ) : (
             <>
               <VideoFramesExtractor
+                ref={extractorRef}
                 activated={editorStep === 'trim'}
                 initialFile={rawVideoFile}
                 hideFileInput
@@ -469,21 +812,50 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
               />
               <LightFieldCropEditor
                 activated={editorStep === 'crop'}
-                onDone={handleSaveAndRepush}
+                hideConfirmButton
+                onDone={handleFinalizeAndDisplay}
               />
 
-              {editorStep !== 'trim' && (
-                <div className="flex justify-end gap-2 pt-2 border-t border-base-300">
+              {/* Persistent Bottom Action Bar across all 3 steps */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-base-300">
+                <span className="text-xs opacity-75">
+                  Editing <strong>#{String(selectedCapture.sequenceNumber).padStart(3, '0')}</strong>
+                </span>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="cursor-pointer flex items-center gap-2 text-xs font-semibold">
+                    <input
+                      type="checkbox"
+                      className="checkbox checkbox-xs checkbox-info"
+                      checked={sendToBlocks}
+                      disabled={!loggedIn}
+                      onChange={(e) => setSendToBlocks(e.target.checked)}
+                    />
+                    <span>Send to Blocks &amp; Playlist</span>
+                  </label>
+
                   <button
                     type="button"
-                    className={cls('btn btn-success', { loading: saving })}
-                    disabled={saving || !frames?.length}
-                    onClick={handleSaveAndRepush}
+                    className={cls('btn btn-sm btn-info', {
+                      'btn-outline': !isPreviewOnDisplay,
+                      loading: previewing,
+                    })}
+                    disabled={previewing || saving || !rawVideoFile}
+                    onClick={handlePreviewOnDisplay}
                   >
-                    Overwrite Quilt &amp; Push to 16&quot; Display
+                    {isPreviewOnDisplay ? '👁 Stop preview' : '👁 Preview on display'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className={cls('btn btn-sm btn-success font-bold', { loading: saving })}
+                    disabled={saving || previewing || !rawVideoFile}
+                    onClick={handleFinalizeAndDisplay}
+                  >
+                    ✓ Finalize and Display Now
                   </button>
                 </div>
-              )}
+              </div>
             </>
           )}
         </div>

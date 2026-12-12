@@ -4,9 +4,11 @@ import React, { FC, useCallback, useEffect, useMemo, useRef, useState } from 're
 import { toast } from 'react-toastify';
 
 import useBlocksAPI from '@/components/blocks/useBlocksAPI';
+import { addHologramToPlaylist } from '@/utils/blocksPlaylist';
 import { canvasToBlob, drawBlobToCanvas } from '@/utils/canvas';
 import { COLS } from '@/utils/constant';
 import {
+  buildBlocksMetadata,
   buildCaptureFileNames,
   EventCaptureRecord,
   EventConfig,
@@ -16,6 +18,7 @@ import {
   readFileFromEventDir,
   saveCapture,
   saveEvent,
+  syncGuestbookJsonToEventDir,
   verifyDirectoryPermission,
   writeBlobToEventDir,
 } from '@/utils/eventDb';
@@ -35,7 +38,7 @@ export interface LiveBoothRunnerProps {
   onEditCapture: (capture: EventCaptureRecord) => void;
 }
 
-type BoothStage = 'idle' | 'standby' | 'countdown' | 'capturing' | 'processing' | 'spotlight';
+type BoothStage = 'idle' | 'countdown' | 'capturing' | 'processing' | 'spotlight';
 
 interface LoopEntry {
   id: string;
@@ -44,6 +47,8 @@ interface LoopEntry {
   viewCount: number;
   isIntro: boolean;
 }
+
+const MANUAL_CEILING_SEC = 90;
 
 function playBeep(freq = 880, durationMs = 140) {
   try {
@@ -64,7 +69,7 @@ function playBeep(freq = 880, durationMs = 140) {
       ctx.close();
     }, durationMs);
   } catch {
-    // Ignore audio context autoplay restrictions if muted
+    // Ignore audio context restrictions if muted
   }
 }
 
@@ -75,18 +80,55 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 }) => {
   const { blocksClient, loggedIn } = useBlocksAPI();
 
-  const [event, setEvent] = useState<EventConfig>(initialEvent);
+  // Default to Manual Capture Mode on booth launch until toggled to Auto
+  const [event, setEvent] = useState<EventConfig>(() => ({
+    ...initialEvent,
+    autoTrim: false,
+    autoUploadToBlocks: initialEvent.autoUploadToBlocks !== false,
+  }));
+
+  // Persist Manual Capture Mode to IndexedDB on mount so the Event card stays in sync
+  const syncedInitModeForIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (syncedInitModeForIdRef.current === initialEvent.id) return;
+    syncedInitModeForIdRef.current = initialEvent.id;
+    if (initialEvent.autoTrim) {
+      const manualEvent = {
+        ...initialEvent,
+        autoTrim: false,
+        autoUploadToBlocks: initialEvent.autoUploadToBlocks !== false,
+      };
+      setEvent(manualEvent);
+      saveEvent(manualEvent).catch(() => {});
+    }
+  }, [initialEvent]);
+
   const [stage, setStage] = useState<BoothStage>('idle');
+  const [isLoopPaused, setIsLoopPaused] = useState<boolean>(false);
   const [countdown, setCountdown] = useState<number>(3);
   const [captureElapsedSec, setCaptureElapsedSec] = useState<number>(0);
 
   const [loopQueue, setLoopQueue] = useState<LoopEntry[]>([]);
   const [activeLoopIndex, setActiveLoopIndex] = useState<number>(0);
   const [captures, setCaptures] = useState<EventCaptureRecord[]>([]);
+  const [latestCapture, setLatestCapture] = useState<EventCaptureRecord | null>(null);
+
+  // Spotlight & Auto-Mode Wiggle Preview state
   const [spotlightCapture, setSpotlightCapture] = useState<EventCaptureRecord | null>(null);
   const [spotlightRemainingSec, setSpotlightRemainingSec] = useState<number>(0);
-  const [logoSplashCanvas, setLogoSplashCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [spotlightPaused, setSpotlightPaused] = useState<boolean>(false);
+  const [spotlightWiggleUrls, setSpotlightWiggleUrls] = useState<string[]>([]);
+  const [wiggleFrameIdx, setWiggleFrameIdx] = useState<number>(0);
 
+  // Spotlight guest metadata & local notes
+  const [spotlightTitleAppend, setSpotlightTitleAppend] = useState<string>('');
+  const [spotlightDescription, setSpotlightDescription] = useState<string>('');
+  const [spotlightPrivateNotes, setSpotlightPrivateNotes] = useState<string>('');
+  const spotlightTitleAppendRef = useRef<string>('');
+  const spotlightDescriptionRef = useRef<string>('');
+  const spotlightPrivateNotesRef = useRef<string>('');
+
+  const [logoSplashCanvas, setLogoSplashCanvas] = useState<HTMLCanvasElement | null>(null);
   const [showSafeGuides, setShowSafeGuides] = useState<boolean>(true);
   const [cameraReady, setCameraReady] = useState<boolean>(false);
   const [cameraResolution, setCameraResolution] = useState<string>('');
@@ -97,6 +139,31 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const capturingSplashRef = useRef<HTMLCanvasElement | null>(null);
   const processingSplashRef = useRef<HTMLCanvasElement | null>(null);
+  const spotlightQuiltCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const captureTimeoutRef = useRef<number | null>(null);
+  const abortedRef = useRef<boolean>(false);
+
+  const isAutoCaptureMode = event.autoTrim;
+  const isAutoBlocksUpload = event.autoUploadToBlocks !== false;
+  const maxCaptureSec = isAutoCaptureMode
+    ? Math.max(3, event.passDurationSec || 15)
+    : MANUAL_CEILING_SEC;
+
+  const resetSpotlightNoteFields = useCallback(() => {
+    setSpotlightTitleAppend('');
+    setSpotlightDescription('');
+    setSpotlightPrivateNotes('');
+    spotlightTitleAppendRef.current = '';
+    spotlightDescriptionRef.current = '';
+    spotlightPrivateNotesRef.current = '';
+  }, []);
+
+  const playDoneChime = useCallback(() => {
+    playBeep(880, 130);
+    window.setTimeout(() => playBeep(1320, 260), 150);
+  }, []);
 
   // Pre-build 3D Z-pop status quilts once for instant display switching
   useEffect(() => {
@@ -122,26 +189,26 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     );
   }, [event.targetFrameCount, event.aspectRatio]);
 
-  // Pre-build calibrated 3D logo Quilt for standby screen and optional idle loop bumpers
+  // Build 3D logo splash quilt for Loop Paused / idle logo bumpers
   useEffect(() => {
-    let cancelled = false;
+    let active = true;
     (async () => {
-      const quilt = await buildLogoSplashQuilt(event.logoDataUrl, {
+      const quilt = await buildLogoSplashQuilt(event.logoImageDataUrl, {
         viewCount: event.targetFrameCount,
         aspectRatio: event.aspectRatio,
         glassesPopPx: event.logoGlassesPopPx ?? 22,
         darkBackground: event.logoDarkBackground ?? true,
         subtitle: event.name,
       });
-      if (!cancelled) {
+      if (active) {
         setLogoSplashCanvas(quilt);
       }
     })();
     return () => {
-      cancelled = true;
+      active = false;
     };
   }, [
-    event.logoDataUrl,
+    event.logoImageDataUrl,
     event.targetFrameCount,
     event.aspectRatio,
     event.logoGlassesPopPx,
@@ -149,331 +216,467 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     event.name,
   ]);
 
-  const applyStandbyDisplay = useCallback(async () => {
-    if ((event.standbyMode ?? 'logo') === 'black') {
+  // Show paused standby state on the 16" display
+  const showPausedScreenOnDisplay = useCallback(async () => {
+    if (event.standbyMode === 'black' || !logoSplashCanvas) {
       await holoplayClient.clearDisplay({ silent: true });
-      return;
-    }
-    if (logoSplashCanvas) {
+    } else {
       await holoplayClient.showQuiltImage(logoSplashCanvas, event.targetFrameCount, {
         silent: true,
       });
     }
   }, [event.standbyMode, event.targetFrameCount, logoSplashCanvas]);
 
-  // Interleave 3D logo Quilt into idle rotation every N guest captures if enabled
-  const effectiveLoopQueue = useMemo(() => {
-    if (!event.includeLogoInLoop || !logoSplashCanvas) {
-      return loopQueue;
-    }
-    const everyN = Math.max(1, event.logoLoopEveryN || 4);
-    const result: LoopEntry[] = [];
-    let captureCounter = 0;
-
-    for (const entry of loopQueue) {
-      result.push(entry);
-      if (!entry.isIntro) {
-        captureCounter += 1;
-        if (captureCounter % everyN === 0) {
-          result.push({
-            id: `logo_bumper_${captureCounter}`,
-            label: '3D Brand Logo',
-            canvas: logoSplashCanvas,
-            viewCount: event.targetFrameCount,
-            isIntro: true,
-          });
-        }
-      }
-    }
-    return result;
-  }, [
-    loopQueue,
-    event.includeLogoInLoop,
-    event.logoLoopEveryN,
-    event.targetFrameCount,
-    logoSplashCanvas,
-  ]);
-
-  // Verify folder permission and hydrate loop queue from pinned intro assets + active captures
+  // Hydrate loop queue from pinned intro assets + active captures
   const hydrateLoopQueue = useCallback(async () => {
     const ok = await verifyDirectoryPermission(event.dirHandle, false);
     setFolderGranted(ok);
 
     const savedCaptures = await listCapturesForEvent(event.id);
+    const nonDiscarded = savedCaptures.filter((c) => c.status !== 'discarded');
+    setLatestCapture(nonDiscarded.length > 0 ? nonDiscarded[nonDiscarded.length - 1] : null);
+
     const activeCaptures = savedCaptures.filter((c) => c.status === 'active');
     setCaptures(activeCaptures);
 
-    if (!ok || !event.dirHandle) {
-      setStatusNote('Folder write permission required before starting capture.');
-      return;
-    }
-
     const entries: LoopEntry[] = [];
 
-    // 1. Pinned intro assets (Event Banner + legacy Kinect Quilts)
-    for (const intro of event.pinnedIntroAssets) {
-      try {
-        const file = await readFileFromEventDir(event.dirHandle, intro.fileName);
-        const canvas = await drawBlobToCanvas(file);
-        entries.push({
-          id: intro.id,
-          label: intro.label,
-          canvas,
-          viewCount: intro.viewCount || event.targetFrameCount,
-          isIntro: true,
-        });
-      } catch (err) {
-        console.warn('Could not load pinned intro asset:', intro.fileName, err);
+    if (ok && event.dirHandle) {
+      for (const intro of event.pinnedIntroAssets || []) {
+        try {
+          const file = await readFileFromEventDir(event.dirHandle, intro.fileName);
+          const canvas = await drawBlobToCanvas(file);
+          entries.push({
+            id: intro.id,
+            label: intro.label,
+            canvas,
+            viewCount: intro.viewCount,
+            isIntro: true,
+          });
+        } catch {
+          // Skip missing optional intro file
+        }
       }
-    }
 
-    // 2. Previously captured active event quilts
-    for (const cap of activeCaptures) {
-      try {
-        const file = await readFileFromEventDir(event.dirHandle, cap.quiltFileName);
-        const canvas = await drawBlobToCanvas(file);
-        entries.push({
-          id: cap.id,
-          label: `#${String(cap.sequenceNumber).padStart(3, '0')}`,
-          canvas,
-          viewCount: cap.viewCount,
-          isIntro: false,
-        });
-      } catch (err) {
-        console.warn('Could not load saved quilt:', cap.quiltFileName, err);
+      for (let idx = 0; idx < activeCaptures.length; idx++) {
+        const cap = activeCaptures[idx];
+        try {
+          const file = await readFileFromEventDir(event.dirHandle, cap.quiltFileName);
+          const canvas = await drawBlobToCanvas(file);
+          entries.push({
+            id: cap.id,
+            label: `#${String(cap.sequenceNumber).padStart(3, '0')}`,
+            canvas,
+            viewCount: cap.viewCount,
+            isIntro: false,
+          });
+
+          if (
+            event.includeLogoInLoop &&
+            logoSplashCanvas &&
+            (idx + 1) % Math.max(1, event.logoLoopEveryN || 4) === 0
+          ) {
+            entries.push({
+              id: `logo_bumper_${idx}`,
+              label: '3D Logo',
+              canvas: logoSplashCanvas,
+              viewCount: event.targetFrameCount,
+              isIntro: true,
+            });
+          }
+        } catch {
+          // Skip missing capture quilt
+        }
       }
     }
 
     setLoopQueue(entries);
     setStatusNote(
-      entries.length
-        ? `Ready — ${entries.length} hologram(s) in rotation loop`
-        : 'Standby — Press Capture or Spacebar to take first hologram'
+      entries.length > 0
+        ? `Ready • ${entries.length} hologram${entries.length === 1 ? '' : 's'} in rotation`
+        : 'Ready • Press Spacebar or Capture to begin'
     );
-  }, [event]);
+  }, [event, logoSplashCanvas]);
 
   useEffect(() => {
     hydrateLoopQueue();
   }, [hydrateLoopQueue]);
 
-  // Open 4K30 camera stream (DJI Osmo Pocket 3)
+  // Camera initialization
   useEffect(() => {
+    let stream: MediaStream | null = null;
     let cancelled = false;
 
-    const startCamera = async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            deviceId: event.cameraDeviceId ? { exact: event.cameraDeviceId } : undefined,
-            width: { ideal: 3840, max: 3840 },
-            height: { ideal: 2160, max: 2160 },
-            frameRate: { ideal: 30 },
-          },
-          audio: false,
-        });
+    (async () => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setStatusNote('Camera API unavailable in this browser');
+        return;
+      }
 
+      try {
+        const constraints: MediaStreamConstraints = {
+          video: event.cameraDeviceId
+            ? {
+                deviceId: { exact: event.cameraDeviceId },
+                width: { ideal: 3840 },
+                height: { ideal: 2160 },
+                frameRate: { ideal: 30 },
+              }
+            : {
+                width: { ideal: 3840 },
+                height: { ideal: 2160 },
+                frameRate: { ideal: 30 },
+              },
+          audio: false,
+        };
+
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
 
         streamRef.current = stream;
+        const track = stream.getVideoTracks()[0];
+        const settings = track.getSettings();
+        setCameraResolution(
+          `${settings.width || '?'}×${settings.height || '?'} @ ${Math.round(
+            settings.frameRate || 30
+          )}fps`
+        );
+        setCameraReady(true);
+
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
-          await videoRef.current.play();
-          const track = stream.getVideoTracks()[0];
-          const settings = track?.getSettings();
-          setCameraResolution(
-            settings?.width && settings?.height ? `${settings.width}×${settings.height}` : 'Live'
-          );
-          setCameraReady(true);
+          await videoRef.current.play().catch(() => {});
         }
       } catch (err) {
-        console.error('Camera error:', err);
-        toast.error('Unable to open camera feed. Check USB-C connection.');
+        console.error('Camera start failed:', err);
+        setCameraReady(false);
+        setStatusNote('Camera unavailable — check USB connection');
       }
-    };
-
-    startCamera();
+    })();
 
     return () => {
       cancelled = true;
-      streamRef.current?.getTracks().forEach((t) => t.stop());
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
       streamRef.current = null;
     };
   }, [event.cameraDeviceId]);
 
-  // Idle rotation loop or standby screen on 16" Looking Glass
+  // Idle slideshow timer + paused standby sync when stage === 'idle'
   useEffect(() => {
-    if (stage === 'standby') {
-      applyStandbyDisplay();
-      return;
-    }
-
     if (stage !== 'idle') return;
 
-    if (effectiveLoopQueue.length === 0) {
-      applyStandbyDisplay();
+    if (isLoopPaused) {
+      showPausedScreenOnDisplay();
       return;
     }
 
-    const currentEntry = effectiveLoopQueue[activeLoopIndex % effectiveLoopQueue.length];
-    if (currentEntry) {
-      holoplayClient.showQuiltImage(currentEntry.canvas, currentEntry.viewCount, { silent: true });
+    if (loopQueue.length === 0) {
+      showPausedScreenOnDisplay();
+      return;
     }
 
-    if (effectiveLoopQueue.length === 1) return;
-
-    const timer = window.setInterval(() => {
-      setActiveLoopIndex((prev) => (prev + 1) % effectiveLoopQueue.length);
-    }, Math.max(3, event.idleLoopIntervalSec) * 1000);
-
-    return () => window.clearInterval(timer);
-  }, [stage, effectiveLoopQueue, activeLoopIndex, event.idleLoopIntervalSec, applyStandbyDisplay]);
-
-  // Spotlight countdown timer
-  useEffect(() => {
-    if (stage !== 'spotlight') return;
-
-    const timer = window.setInterval(() => {
-      setSpotlightRemainingSec((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(timer);
-          setSpotlightCapture(null);
-          setStage('idle');
-          return 0;
-        }
-        return prev - 1;
+    const currentEntry = loopQueue[activeLoopIndex % loopQueue.length];
+    if (currentEntry) {
+      holoplayClient.showQuiltImage(currentEntry.canvas, currentEntry.viewCount, {
+        silent: true,
       });
-    }, 1000);
+    }
+
+    if (loopQueue.length <= 1) return;
+
+    const timer = window.setInterval(() => {
+      setActiveLoopIndex((prev) => (prev + 1) % loopQueue.length);
+    }, Math.max(2, event.idleLoopIntervalSec || 10) * 1000);
 
     return () => window.clearInterval(timer);
-  }, [stage]);
+  }, [
+    stage,
+    isLoopPaused,
+    loopQueue,
+    activeLoopIndex,
+    event.idleLoopIntervalSec,
+    showPausedScreenOnDisplay,
+  ]);
 
-  // Background Looking Glass Blocks upload (non-blocking)
+  // Wiggle preview animation while spotlight is visible
+  useEffect(() => {
+    if (stage !== 'spotlight' || spotlightWiggleUrls.length <= 1) return;
+    const wiggleTimer = window.setInterval(() => {
+      setWiggleFrameIdx((prev) => (prev + 1) % spotlightWiggleUrls.length);
+    }, 140);
+    return () => window.clearInterval(wiggleTimer);
+  }, [stage, spotlightWiggleUrls]);
+
+  // Cleanup wiggle object URLs when leaving spotlight
+  const clearSpotlightWiggle = useCallback(() => {
+    setSpotlightWiggleUrls((prev) => {
+      prev.forEach((u) => URL.revokeObjectURL(u));
+      return [];
+    });
+    spotlightQuiltCanvasRef.current = null;
+    setWiggleFrameIdx(0);
+    setSpotlightPaused(false);
+    resetSpotlightNoteFields();
+  }, [resetSpotlightNoteFields]);
+
+  // Background Blocks upload helper (only sends title & description; never privateNotes)
   const queueBlocksUpload = useCallback(
-    async (capture: EventCaptureRecord, quiltCanvas: HTMLCanvasElement) => {
+    async (captureRecord: EventCaptureRecord, quiltCanvas: HTMLCanvasElement) => {
       if (!loggedIn || !blocksClient) {
-        await patchCapture(capture.id, {
+        await patchCapture(captureRecord.id, {
           blocksSyncStatus: 'error',
-          blocksError: 'Not logged in to Looking Glass Blocks when captured',
+          blocksError: 'Not logged in to Blocks when captured',
         });
         return;
       }
 
-      await patchCapture(capture.id, { blocksSyncStatus: 'syncing', blocksError: undefined });
       try {
-        const jpegBlob = await canvasToBlob(quiltCanvas, 0.92);
-        const file = new File([jpegBlob], capture.quiltFileName.replace(/\.png$/, '.jpg'), {
-          type: 'image/jpeg',
-        });
-        const rows = Math.ceil(capture.viewCount / COLS);
-        const seqLabel = String(capture.sequenceNumber).padStart(3, '0');
-
-        const hologram = await blocksClient.uploadAndCreateQuiltHologram(file, {
-          isPublished: true,
-          privacy: PrivacyType.Unlisted,
-          title: `${event.name} #${seqLabel}`,
-          description: `Captured live at ${event.name} with Looking Gloves AR`,
-          aspectRatio: capture.aspectRatio,
-          quiltCols: COLS,
-          quiltRows: rows,
-          quiltTileCount: capture.viewCount,
-        });
-
-        // Attach to selected event playlist if supported by the SDK instance
-       if (event.blocksPlaylistId && hologram?.id) {
-          const clientWithPlaylist = blocksClient as unknown as {
-            addHologramToPlaylist?: (playlistId: string, hologramId: string) => Promise<unknown>;
-          };
-          await clientWithPlaylist.addHologramToPlaylist?.(event.blocksPlaylistId, String(hologram.id));
-        }
-
-        await patchCapture(capture.id, {
-          blocksSyncStatus: 'synced',
-          blocksHologramId: hologram?.id != null ? String(hologram.id) : undefined,
-          blocksPermalink: hologram?.permalink,
+        await patchCapture(captureRecord.id, {
+          blocksSyncStatus: 'uploading',
           blocksError: undefined,
         });
+
+        const jpegBlob = await canvasToBlob(quiltCanvas, 'image/jpeg', 0.92);
+        const jpegFile = new File(
+          [jpegBlob],
+          captureRecord.quiltFileName.replace(/\.png$/i, '.jpg'),
+          { type: 'image/jpeg' }
+        );
+
+        const { title, description } = buildBlocksMetadata(
+          event.name,
+          captureRecord.sequenceNumber,
+          captureRecord
+        );
+
+        const rows = Math.ceil(captureRecord.viewCount / COLS);
+        const created = await blocksClient.uploadAndCreateQuiltHologram(jpegFile, {
+          isPublished: true,
+          privacy: PrivacyType.Unlisted,
+          title,
+          description,
+          aspectRatio: captureRecord.aspectRatio,
+          quiltCols: COLS,
+          quiltRows: rows,
+          quiltTileCount: captureRecord.viewCount,
+        });
+
+        const hologramId = created?.id ? String(created.id) : undefined;
+        if (created?.id && event.blocksPlaylistId) {
+          await addHologramToPlaylist(
+            blocksClient,
+            Number(event.blocksPlaylistId),
+            Number(created.id)
+          );
+        }
+
+        await patchCapture(captureRecord.id, {
+          blocksSyncStatus: 'synced',
+          blocksHologramId: hologramId,
+          blocksPermalink: created?.permalink,
+          blocksError: undefined,
+        });
+        await syncGuestbookJsonToEventDir(event);
       } catch (err) {
-        console.error('Background Blocks upload failed:', err);
-        await patchCapture(capture.id, {
+        console.error('Blocks upload error:', err);
+        await patchCapture(captureRecord.id, {
           blocksSyncStatus: 'error',
-          blocksError: err instanceof Error ? err.message : 'Blocks sync error',
+          blocksError: err instanceof Error ? err.message : 'Blocks upload failed',
         });
       }
     },
-    [blocksClient, loggedIn, event.name, event.blocksPlaylistId]
+    [blocksClient, loggedIn, event]
   );
 
-  // Run 3-2-1 countdown -> MediaRecorder pass -> Quilt stitch -> Disk archive -> Spotlight
+  // Persist any spotlight note fields entered before closing spotlight
+  const commitSpotlightFields = useCallback(
+    async (captureRecord: EventCaptureRecord): Promise<EventCaptureRecord> => {
+      const blocksTitleAppend = spotlightTitleAppendRef.current.trim() || undefined;
+      const blocksDescription = spotlightDescriptionRef.current.trim() || undefined;
+      const privateNotes = spotlightPrivateNotesRef.current.trim() || undefined;
+
+      if (blocksTitleAppend || blocksDescription || privateNotes) {
+        const updated = await patchCapture(captureRecord.id, {
+          blocksTitleAppend,
+          blocksDescription,
+          privateNotes,
+        });
+        await syncGuestbookJsonToEventDir(event);
+        return updated || { ...captureRecord, blocksTitleAppend, blocksDescription, privateNotes };
+      }
+
+      return captureRecord;
+    },
+    [event]
+  );
+
+  // Spotlight countdown (Auto Capture Mode)
+  useEffect(() => {
+    if (stage !== 'spotlight' || !spotlightCapture || spotlightPaused) return;
+
+    if (spotlightRemainingSec <= 0) {
+      const doneCapture = spotlightCapture;
+      const quiltToUpload =
+        spotlightQuiltCanvasRef.current ||
+        loopQueue.find((l) => l.id === doneCapture.id)?.canvas ||
+        processingSplashRef.current!;
+
+      (async () => {
+        const enriched = await commitSpotlightFields(doneCapture);
+        clearSpotlightWiggle();
+        setSpotlightCapture(null);
+        setStage('idle');
+        await hydrateLoopQueue();
+        if (isAutoBlocksUpload) {
+          queueBlocksUpload(enriched, quiltToUpload);
+        }
+      })();
+      return;
+    }
+
+    const tick = window.setTimeout(() => {
+      setSpotlightRemainingSec((s) => s - 1);
+    }, 1000);
+
+    return () => window.clearTimeout(tick);
+  }, [
+    stage,
+    spotlightCapture,
+    spotlightRemainingSec,
+    spotlightPaused,
+    commitSpotlightFields,
+    clearSpotlightWiggle,
+    hydrateLoopQueue,
+    queueBlocksUpload,
+    isAutoBlocksUpload,
+    loopQueue,
+  ]);
+
+  const handleStopCapture = useCallback(() => {
+    if (captureTimeoutRef.current) {
+      window.clearTimeout(captureTimeoutRef.current);
+      captureTimeoutRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+  }, []);
+
+  const handleAbortCapture = useCallback(() => {
+    abortedRef.current = true;
+    if (captureTimeoutRef.current) {
+      window.clearTimeout(captureTimeoutRef.current);
+      captureTimeoutRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+    setStage('idle');
+    setStatusNote(isLoopPaused ? 'Loop Paused' : 'Capture cancelled');
+    toast.info('Capture cancelled');
+  }, [isLoopPaused]);
+
   const triggerCaptureSequence = useCallback(async () => {
-    if (stage !== 'idle' && stage !== 'standby') return;
-    if (!streamRef.current || !cameraReady) {
-      toast.error('Camera stream not ready.');
+    if (stage !== 'idle') return;
+    if (!cameraReady || !streamRef.current) {
+      toast.warn('Camera is not ready yet.');
+      return;
+    }
+    if (!event.dirHandle) {
+      toast.warn('No local archive folder selected. Configure one in Setup.');
       return;
     }
 
-    const granted = await verifyDirectoryPermission(event.dirHandle, true);
-    setFolderGranted(granted);
-    if (!granted || !event.dirHandle) {
-      toast.error('Please grant folder write permission first.');
+    const writable = await verifyDirectoryPermission(event.dirHandle, true);
+    if (!writable) {
+      toast.error('Folder write permission denied.');
       return;
     }
 
-    // 1. Countdown + "Capturing hologram..." subtle Z-pop splash on 16" display
+    abortedRef.current = false;
     setStage('countdown');
+    setCountdown(3);
+    playBeep(660, 120);
+
     if (capturingSplashRef.current) {
       holoplayClient.showQuiltImage(capturingSplashRef.current, event.targetFrameCount, {
         silent: true,
       });
     }
 
-    for (let c = 3; c >= 1; c--) {
+    for (let c = 2; c >= 1; c--) {
+      await new Promise((r) => window.setTimeout(r, 900));
+      if (abortedRef.current) return;
       setCountdown(c);
       playBeep(660, 120);
-      await new Promise((r) => setTimeout(r, 900));
     }
-    playBeep(1040, 220);
 
-    // 2. Record pass via MediaRecorder
+    await new Promise((r) => window.setTimeout(r, 900));
+    if (abortedRef.current) return;
+
+    playBeep(1046, 220);
     setStage('capturing');
     setCaptureElapsedSec(0);
 
-    const mimeType = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1')
-      ? 'video/mp4;codecs=avc1'
-      : MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : 'video/webm';
-    const videoExt: 'mp4' | 'webm' = mimeType.startsWith('video/mp4') ? 'mp4' : 'webm';
+    const mimeCandidates = [
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp8',
+      'video/webm',
+      'video/mp4',
+    ];
+    const supportedMime =
+      mimeCandidates.find(
+        (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)
+      ) || '';
+    const extension = supportedMime.includes('mp4') ? 'mp4' : 'webm';
 
     const chunks: BlobPart[] = [];
-    const recorder = new MediaRecorder(streamRef.current, {
-      mimeType,
-      videoBitsPerSecond: 25_000_000,
-    });
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
+    const recorder = supportedMime
+      ? new MediaRecorder(streamRef.current, {
+          mimeType: supportedMime,
+          videoBitsPerSecond: 18_000_000,
+        })
+      : new MediaRecorder(streamRef.current);
+
+    recorderRef.current = recorder;
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        chunks.push(ev.data);
+      }
     };
 
-    const startTime = performance.now();
-    const progressTimer = window.setInterval(() => {
-      setCaptureElapsedSec(Number(((performance.now() - startTime) / 1000).toFixed(1)));
+    const startTimeMs = performance.now();
+    const elapsedTimer = window.setInterval(() => {
+      setCaptureElapsedSec((performance.now() - startTimeMs) / 1000);
     }, 100);
 
-    const videoBlob = await new Promise<Blob>((resolve) => {
+    const videoBlob: Blob = await new Promise((resolve) => {
       recorder.onstop = () => {
-        window.clearInterval(progressTimer);
-        resolve(new Blob(chunks, { type: mimeType }));
+        window.clearInterval(elapsedTimer);
+        resolve(new Blob(chunks, { type: supportedMime || 'video/webm' }));
       };
-      recorder.start(200);
-      window.setTimeout(() => {
-        if (recorder.state !== 'inactive') recorder.stop();
-      }, event.passDurationSec * 1000);
+      recorder.start(250);
+
+      captureTimeoutRef.current = window.setTimeout(() => {
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+      }, maxCaptureSec * 1000);
     });
 
-    // 3. Switch 16" display to "Processing hologram..." (stronger forward Z-pop)
+    if (abortedRef.current) {
+      return;
+    }
+
+    playDoneChime();
     setStage('processing');
+    setStatusNote('Stitching light-field Quilt...');
+
     if (processingSplashRef.current) {
       holoplayClient.showQuiltImage(processingSplashRef.current, event.targetFrameCount, {
         silent: true,
@@ -481,311 +684,609 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     }
 
     try {
-      const seq = await getNextSequenceNumber(event.id);
-      const { rawVideoFileName, quiltFileName } = buildCaptureFileNames(event.slug, seq, videoExt);
+      const seqNum = await getNextSequenceNumber(event.id);
+      const { rawVideoFileName, quiltFileName } = buildCaptureFileNames(
+        event.slug,
+        seqNum,
+        extension
+      );
 
-      // Write raw video immediately to disk
       await writeBlobToEventDir(event.dirHandle, rawVideoFileName, videoBlob);
 
-      // Extract frames with auto-trim presets and stitch Quilt
-      const { frames } = await extractFramesFromVideoBlob(videoBlob, {
+      const trimStart = isAutoCaptureMode ? event.trimStartSec : 0;
+      const trimEnd = isAutoCaptureMode ? event.trimEndSec : 0;
+      const focusVal = event.lockConvergence ? event.convergenceOffset : 0;
+
+      const { frames: extractedFrames, durationSec } = await extractFramesFromVideoBlob(videoBlob, {
         targetCount: event.targetFrameCount,
-        trimStartSec: event.autoTrim ? event.trimStartSec : 0,
-        trimEndSec: event.autoTrim ? event.trimEndSec : 0,
+        trimStartSec: trimStart,
+        trimEndSec: trimEnd,
       });
 
-      const effectiveAspect = getQuiltTileAspect(frames[0], event.cropRegion, event.aspectRatio);
+      const effectiveAspect = getQuiltTileAspect(
+        extractedFrames[0],
+        event.cropRegion,
+        event.aspectRatio
+      );
 
-      const quiltCanvas = buildQuiltCanvas(frames, {
-        focus: event.lockConvergence ? event.convergenceOffset : 0,
+      const quiltCanvas = buildQuiltCanvas(extractedFrames, {
+        focus: focusVal,
         cropRegion: event.cropRegion,
         reverseOrder: event.reverseViewOrder,
         targetAspectRatio: event.aspectRatio,
       });
 
-      const quiltPngBlob = await canvasToPngBlob(quiltCanvas);
-      await writeBlobToEventDir(event.dirHandle, quiltFileName, quiltPngBlob);
+      const quiltBlob = await canvasToPngBlob(quiltCanvas);
+      await writeBlobToEventDir(event.dirHandle, quiltFileName, quiltBlob);
 
       const now = Date.now();
       const record: EventCaptureRecord = {
-        id: crypto.randomUUID(),
+        id: `cap_${event.id}_${now}`,
         eventId: event.id,
-        sequenceNumber: seq,
+        sequenceNumber: seqNum,
         createdAt: now,
         updatedAt: now,
         rawVideoFileName,
         quiltFileName,
-        viewCount: frames.length,
-        aspectRatio: effectiveAspect,
-        trimStartSec: event.autoTrim ? event.trimStartSec : 0,
-        trimEndSec: event.autoTrim ? event.trimEndSec : 0,
-        convergenceOffset: event.lockConvergence ? event.convergenceOffset : 0,
+        durationSec,
+        trimStartSec: trimStart,
+        trimEndSec: trimEnd,
+        convergenceOffset: focusVal,
+        cropRegion: event.cropRegion,
         reverseViewOrder: event.reverseViewOrder,
-        status: 'active',
-        blocksSyncStatus: loggedIn ? 'pending' : 'error',
-        blocksError: loggedIn ? undefined : 'Not logged in to Looking Glass Blocks when captured',
+        viewCount: extractedFrames.length,
+        aspectRatio: effectiveAspect,
+        status: isAutoCaptureMode ? 'active' : 'pending',
+        blocksSyncStatus: 'pending',
       };
 
       await saveCapture(record);
+      await syncGuestbookJsonToEventDir(event);
 
-      // Add to local loop queue
-      const newEntry: LoopEntry = {
-        id: record.id,
-        label: `#${String(seq).padStart(3, '0')}`,
-        canvas: quiltCanvas,
-        viewCount: record.viewCount,
-        isIntro: false,
-      };
-      setLoopQueue((prev) => [...prev, newEntry]);
-      setCaptures((prev) => [...prev, record]);
-      setStatusNote(`Ready — ${loopQueue.length + 1} hologram(s) in rotation loop`);
+      // Manual Capture Mode: jump straight to Review / Re-edit with filmstrip minimized
+      if (!isAutoCaptureMode) {
+        setStage('idle');
+        onEditCapture(record);
+        return;
+      }
 
-      // 4. Instant Guest Spotlight on 16" display
-      await holoplayClient.showQuiltImage(quiltCanvas, record.viewCount, { silent: true });
+      // Auto Capture Mode: build 5-frame in-browser wiggle preview & enter Spotlight
+      const sampleIndices = [0, 0.25, 0.5, 0.75, 1].map((pct) =>
+        Math.min(extractedFrames.length - 1, Math.floor(pct * (extractedFrames.length - 1)))
+      );
+      const wiggleUrls: string[] = [];
+      for (const idx of sampleIndices) {
+        const b = await canvasToBlob(extractedFrames[idx], 'image/jpeg', 0.85);
+        wiggleUrls.push(URL.createObjectURL(b));
+      }
+
+      resetSpotlightNoteFields();
+      spotlightQuiltCanvasRef.current = quiltCanvas;
+      setSpotlightWiggleUrls(wiggleUrls);
+      setWiggleFrameIdx(0);
+      setSpotlightPaused(false);
       setSpotlightCapture(record);
       setSpotlightRemainingSec(Math.max(3, event.spotlightDurationSec || 15));
       setStage('spotlight');
+      setStatusNote(`Spotlight #${String(seqNum).padStart(3, '0')}`);
 
-      // 5. Queue non-blocking Blocks sync
-      void queueBlocksUpload(record, quiltCanvas);
-
-      // If operator disabled autoTrim or lockConvergence, jump straight to Re-edit
-      if (!event.autoTrim || !event.lockConvergence) {
-        onEditCapture(record);
-      }
+      await holoplayClient.showQuiltImage(quiltCanvas, record.viewCount, { silent: true });
+      await hydrateLoopQueue();
     } catch (err) {
-      console.error('Capture pipeline failed:', err);
-      toast.error('Failed to process capture. Resuming idle loop.');
+      console.error('Capture processing failed:', err);
+      toast.error('Failed to process hologram capture.');
       setStage('idle');
     }
-  }, [stage, cameraReady, event, loggedIn, loopQueue.length, queueBlocksUpload, onEditCapture]);
+  }, [
+    stage,
+    cameraReady,
+    streamRef,
+    event,
+    maxCaptureSec,
+    playDoneChime,
+    isAutoCaptureMode,
+    onEditCapture,
+    resetSpotlightNoteFields,
+    hydrateLoopQueue,
+  ]);
 
-  // Spacebar shortcut for hands-free booth triggering
+  // Spacebar (Start / Finish) & Escape (Abort) shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && document.activeElement?.tagName !== 'INPUT') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || activeEl?.isContentEditable) {
+        return;
+      }
+      if (e.code === 'Space') {
         e.preventDefault();
-        if (stage === 'idle' || stage === 'standby') {
+        if (stage === 'idle') {
           triggerCaptureSequence();
+        } else if (stage === 'capturing') {
+          handleStopCapture();
+        }
+      } else if (e.code === 'Escape') {
+        if (stage === 'countdown' || stage === 'capturing') {
+          e.preventDefault();
+          handleAbortCapture();
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stage, triggerCaptureSequence]);
+  }, [stage, triggerCaptureSequence, handleStopCapture, handleAbortCapture]);
 
-  // Spotlight Recovery Action 1: Cancel & Edit
-  const handleCancelAndEdit = () => {
+  // Spotlight Action 1: Keep / Done immediately
+  const handleSpotlightKeepNow = async () => {
     if (!spotlightCapture) return;
     const target = spotlightCapture;
-    if (processingSplashRef.current) {
-      holoplayClient.showQuiltImage(processingSplashRef.current, event.targetFrameCount, {
-        silent: true,
-      });
-    }
+    const quiltToUpload =
+      spotlightQuiltCanvasRef.current || loopQueue.find((l) => l.id === target.id)?.canvas;
+
+    const enriched = await commitSpotlightFields(target);
+    clearSpotlightWiggle();
     setSpotlightCapture(null);
     setStage('idle');
-    onEditCapture(target);
+    await hydrateLoopQueue();
+    if (quiltToUpload && isAutoBlocksUpload) {
+      queueBlocksUpload(enriched, quiltToUpload);
+    } else if (!isAutoBlocksUpload) {
+      toast.info(`Saved #${String(target.sequenceNumber).padStart(3, '0')} locally (Blocks sync off)`);
+    }
   };
 
-  // Spotlight Recovery Action 2: Cancel & Discard
-  const handleCancelAndDiscard = async () => {
+  // Spotlight Action 2: Edit capture
+  const handleSpotlightEdit = async () => {
+    if (!spotlightCapture) return;
+    const target = spotlightCapture;
+    const enriched = await commitSpotlightFields(target);
+    clearSpotlightWiggle();
+    setSpotlightCapture(null);
+    setStage('idle');
+    onEditCapture(enriched);
+  };
+
+  // Spotlight Action 3: Discard & Cancel
+  const handleSpotlightDiscard = async () => {
     if (!spotlightCapture) return;
     const target = spotlightCapture;
     await patchCapture(target.id, { status: 'discarded' });
-    setLoopQueue((prev) => prev.filter((item) => item.id !== target.id));
-    setCaptures((prev) => prev.filter((item) => item.id !== target.id));
+    await syncGuestbookJsonToEventDir(event);
+    clearSpotlightWiggle();
     setSpotlightCapture(null);
     setStage('idle');
+    await hydrateLoopQueue();
     toast.info(`Discarded capture #${String(target.sequenceNumber).padStart(3, '0')}`);
   };
 
-  // Live adjustment of idle loop interval
+  const handleToggleCaptureMode = async () => {
+    const nextAuto = !event.autoTrim;
+    const updated = await saveEvent({ ...event, autoTrim: nextAuto });
+    setEvent(updated);
+    toast.info(
+      nextAuto
+        ? 'Switched to Auto Capture Mode (auto-trim & spotlight)'
+        : 'Switched to Manual Capture Mode (90s ceiling & trim editor)'
+    );
+  };
+
+  const handleToggleBlocksUploadMode = async () => {
+    const nextAutoUpload = !isAutoBlocksUpload;
+    const updated = await saveEvent({ ...event, autoUploadToBlocks: nextAutoUpload });
+    setEvent(updated);
+    toast.info(
+      nextAutoUpload
+        ? 'Blocks Sync: Auto (captures publish to Blocks & Playlist)'
+        : 'Blocks Sync: Local Only (captures stay on disk until uploaded)'
+    );
+  };
+
+  const handleTogglePauseLoop = () => {
+    setIsLoopPaused((prev) => {
+      const next = !prev;
+      setStatusNote(
+        next
+          ? event.standbyMode === 'black'
+            ? 'Loop Paused (Black Screen)'
+            : 'Loop Paused (3D Logo)'
+          : `Loop active (${loopQueue.length} items)`
+      );
+      return next;
+    });
+  };
+
   const handleIdleIntervalChange = async (seconds: number) => {
     const updated = await saveEvent({ ...event, idleLoopIntervalSec: seconds });
     setEvent(updated);
   };
 
+  const pausedBadgeLabel = useMemo(
+    () =>
+      event.standbyMode === 'black'
+        ? 'Loop Paused (Black Screen)'
+        : 'Loop Paused (3D Logo)',
+    [event.standbyMode]
+  );
+
   return (
     <div className="w-full max-w-5xl flex flex-col gap-4 pb-10">
       {/* Top Operator Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-base-200/80 p-3 rounded-xl border border-base-300">
-        <div>
-          <h2 className="m-0 text-lg font-bold">{event.name}</h2>
-          <p className="m-0 text-xs opacity-75">
-            {statusNote} • Camera: {cameraResolution || 'Connecting...'} • Captures:{' '}
-            {captures.length}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 bg-base-200/80 px-3 py-2.5 rounded-xl border border-base-300">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h2 className="m-0 text-base font-bold truncate">{event.name}</h2>
+            {isLoopPaused && (
+              <span className="badge badge-warning badge-sm font-semibold shrink-0">
+                {pausedBadgeLabel}
+              </span>
+            )}
+          </div>
+          <p className="m-0 text-xs opacity-75 truncate">
+            {isLoopPaused ? pausedBadgeLabel : statusNote} • Camera:{' '}
+            {cameraResolution || 'Connecting...'} • Captures: {captures.length}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-1 text-xs">
-            <span>Loop Dwell (s):</span>
-            <input
-              type="number"
-              min={3}
-              max={60}
-              className="input input-bordered input-xs w-16"
-              value={event.idleLoopIntervalSec}
-              onChange={(e) => handleIdleIntervalChange(Number(e.target.value) || 10)}
-            />
-          </label>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {/* Capture Mode Group */}
+          <div className="flex items-center gap-1.5 bg-base-100 px-2 py-1 rounded-lg border border-base-300 shrink-0">
+            <span className="text-[11px] font-semibold uppercase tracking-wide opacity-65 select-none">
+              Capture
+            </span>
+            <div className="join border border-base-300 rounded-md overflow-hidden">
+              <button
+                type="button"
+                disabled={stage !== 'idle'}
+                className={cls(
+                  'btn btn-xs join-item font-bold whitespace-nowrap px-2 border-0',
+                  !isAutoCaptureMode ? 'btn-warning' : 'btn-ghost bg-base-200/60'
+                )}
+                onClick={() => isAutoCaptureMode && handleToggleCaptureMode()}
+              >
+                Manual (90s)
+              </button>
+              <button
+                type="button"
+                disabled={stage !== 'idle'}
+                className={cls(
+                  'btn btn-xs join-item font-bold whitespace-nowrap px-2 border-0',
+                  isAutoCaptureMode ? 'btn-success' : 'btn-ghost bg-base-200/60'
+                )}
+                onClick={() => !isAutoCaptureMode && handleToggleCaptureMode()}
+              >
+                Auto
+              </button>
+            </div>
+          </div>
+
+          {/* Blocks Sync Group */}
+          <div className="flex items-center gap-1.5 bg-base-100 px-2 py-1 rounded-lg border border-base-300 shrink-0">
+            <span className="text-[11px] font-semibold uppercase tracking-wide opacity-65 select-none">
+              Blocks
+            </span>
+            <div className="join border border-base-300 rounded-md overflow-hidden">
+              <button
+                type="button"
+                disabled={stage !== 'idle'}
+                className={cls(
+                  'btn btn-xs join-item font-bold whitespace-nowrap px-2 border-0',
+                  isAutoBlocksUpload ? 'btn-info' : 'btn-ghost bg-base-200/60'
+                )}
+                onClick={() => !isAutoBlocksUpload && handleToggleBlocksUploadMode()}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                disabled={stage !== 'idle'}
+                className={cls(
+                  'btn btn-xs join-item font-bold whitespace-nowrap px-2 border-0',
+                  !isAutoBlocksUpload ? 'btn-neutral' : 'btn-ghost bg-base-200/60'
+                )}
+                onClick={() => isAutoBlocksUpload && handleToggleBlocksUploadMode()}
+              >
+                Local Only
+              </button>
+            </div>
+          </div>
+
+          {/* Display Loop Group (Dwell + Pause/Resume) */}
+          <div className="flex items-center gap-1.5 bg-base-100 px-2 py-1 rounded-lg border border-base-300 shrink-0">
+            <span className="text-[11px] font-semibold uppercase tracking-wide opacity-65 select-none">
+              Loop
+            </span>
+            <div className="flex items-center gap-1 text-xs whitespace-nowrap">
+              <span className="opacity-75">Dwell:</span>
+              <input
+                type="number"
+                min="2"
+                max="120"
+                className="input input-bordered input-xs w-11 font-mono text-center px-1"
+                value={event.idleLoopIntervalSec}
+                onChange={(e) => handleIdleIntervalChange(parseInt(e.target.value, 10) || 10)}
+              />
+              <span className="opacity-75">s</span>
+            </div>
+            <button
+              type="button"
+              className={cls(
+                'btn btn-xs font-bold whitespace-nowrap px-2',
+                isLoopPaused ? 'btn-warning' : 'btn-outline'
+              )}
+              onClick={handleTogglePauseLoop}
+            >
+              {isLoopPaused ? '▶ Resume Loop' : '⏸ Pause Loop'}
+            </button>
+          </div>
 
           <button
             type="button"
-            className={cls('btn btn-xs', stage === 'standby' ? 'btn-warning' : 'btn-outline')}
-            disabled={stage !== 'idle' && stage !== 'standby'}
-            onClick={() => setStage((s) => (s === 'standby' ? 'idle' : 'standby'))}
+            className="btn btn-xs btn-ghost shrink-0 whitespace-nowrap px-2"
+            onClick={onExit}
           >
-            {stage === 'standby' ? 'Resume Loop' : 'Standby'}
-          </button>
-
-          <button
-            type="button"
-            className={cls('btn btn-xs', showSafeGuides ? 'btn-info' : 'btn-ghost')}
-            onClick={() => setShowSafeGuides((v) => !v)}
-          >
-            16:9 / 9:16 Guides
-          </button>
-
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onExit}>
-            ← Exit Booth
+            ← Exit
           </button>
         </div>
       </div>
 
-      {/* Folder Permission Banner if needed */}
-      {!folderGranted && (
-        <div className="alert alert-warning py-2 text-sm flex justify-between">
-          <span>Local disk write permission needs confirmation before capturing.</span>
-          <button
-            type="button"
-            className="btn btn-xs btn-warning"
-            onClick={async () => {
-              const ok = await verifyDirectoryPermission(event.dirHandle, true);
-              setFolderGranted(ok);
-              if (ok) hydrateLoopQueue();
-            }}
-          >
-            Authorize Folder
-          </button>
-        </div>
-      )}
-
-      {/* Live 4K30 Camera Viewport + Safe-Zone Reticle */}
-      <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden shadow-lg border border-base-300">
-        <video ref={videoRef} muted playsInline className="w-full h-full object-contain" />
-
-        {/* Framing Guides Overlay */}
-        {showSafeGuides && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            {/* Outer 16:9 Landscape Safe Margin */}
-            <div className="w-[88%] h-[88%] border-2 border-sky-400/70 rounded relative">
-              <span className="absolute top-1 left-2 text-[10px] font-mono bg-black/60 text-sky-300 px-1.5 py-0.5 rounded">
-                16:9 LANDSCAPE SAFE (16&quot; LKG)
-              </span>
-            </div>
-            {/* Inner 9:16 Portrait Center-Safe Guide */}
-            <div className="absolute h-[88%] aspect-[9/16] border border-dashed border-amber-400/80 flex items-end justify-center pb-1">
-              <span className="text-[10px] font-mono bg-black/60 text-amber-300 px-1.5 py-0.5 rounded">
-                9:16 GO / PORTRAIT SAFE
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Standby Indicator */}
-        {stage === 'standby' && (
-          <div className="pointer-events-none absolute top-3 right-3">
-            <span className="badge badge-warning font-semibold">
-              STANDBY ({(event.standbyMode ?? 'logo') === 'logo' ? '3D Logo' : 'Black Screen'})
-            </span>
-          </div>
-        )}
-
-        {/* Countdown / Active Capture Overlay */}
-        {stage === 'countdown' && (
-          <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center text-white">
-            <span className="text-7xl font-black tracking-tight animate-pulse">{countdown}</span>
-            <span className="text-sm uppercase tracking-widest mt-2 text-sky-300">
-              Look at the camera
-            </span>
-          </div>
-        )}
-
-        {stage === 'capturing' && (
-          <div className="absolute inset-0 bg-sky-950/35 flex flex-col items-center justify-center text-white">
-            <span className="badge badge-error badge-lg gap-2 animate-pulse">
-              ● RECORDING RAIL PASS ({captureElapsedSec.toFixed(1)}s /{' '}
-              {event.passDurationSec.toFixed(1)}s)
-            </span>
-          </div>
-        )}
-
-        {stage === 'processing' && (
-          <div className="absolute inset-0 bg-purple-950/65 flex flex-col items-center justify-center text-white">
-            <span className="loading loading-spinner loading-lg text-purple-300" />
-            <span className="mt-3 font-semibold">Stitching 3D Quilt &amp; Archiving...</span>
-          </div>
-        )}
-      </div>
-
-      {/* Spotlight Recovery Bar OR Primary Capture Trigger */}
-      {stage === 'spotlight' && spotlightCapture ? (
-        <div className="p-4 rounded-xl bg-success/15 border border-success flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="font-bold text-success">
-              Spotlight Live on 16&quot; Display — Capture #
-              {String(spotlightCapture.sequenceNumber).padStart(3, '0')} ({spotlightRemainingSec}s)
-            </div>
-            <div className="text-xs opacity-80">
-              Saved {spotlightCapture.rawVideoFileName} + {spotlightCapture.quiltFileName}
+      {/* Active Recording / Countdown Banner */}
+      {(stage === 'countdown' || stage === 'capturing') && (
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-error/15 border-2 border-error">
+          <div className="flex items-center gap-3">
+            <span className="loading loading-ring loading-md text-error" />
+            <div>
+              <p className="m-0 font-bold text-base">
+                {stage === 'countdown'
+                  ? `Starting in ${countdown}... (Start the rail pass now!)`
+                  : `Recording pass: ${captureElapsedSec.toFixed(1)}s / ${maxCaptureSec}s max`}
+              </p>
+              <p className="m-0 text-xs opacity-80">
+                Press <strong>Spacebar</strong> or click <strong>Stop &amp; Build</strong> as soon as the rail finishes.
+              </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
+            {stage === 'capturing' && (
+              <button
+                type="button"
+                className="btn btn-success btn-md font-bold"
+                onClick={handleStopCapture}
+              >
+                ■ Stop &amp; Build Hologram (Space)
+              </button>
+            )}
             <button
               type="button"
-              className="btn btn-sm btn-warning"
-              onClick={handleCancelAndEdit}
+              className="btn btn-outline btn-error btn-sm"
+              onClick={handleAbortCapture}
             >
-              Cancel &amp; Edit
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-error btn-outline"
-              onClick={handleCancelAndDiscard}
-            >
-              Cancel &amp; Discard
+              Abort (Esc)
             </button>
           </div>
         </div>
-      ) : (
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <button
-            type="button"
-            className="btn btn-primary btn-lg flex-1 min-w-[240px]"
-            disabled={(stage !== 'idle' && stage !== 'standby') || !cameraReady || !folderGranted}
-            onClick={triggerCaptureSequence}
-          >
-            {stage === 'idle' || stage === 'standby'
-              ? '📸 Capture Hologram (Spacebar)'
-              : 'Capture in Progress...'}
-          </button>
+      )}
 
-          {captures.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-outline"
-              disabled={stage !== 'idle' && stage !== 'standby'}
-              onClick={() => onEditCapture(captures[captures.length - 1])}
-            >
-              Review / Re-Edit Last (#
-              {String(captures[captures.length - 1].sequenceNumber).padStart(3, '0')})
-            </button>
-          )}
+      {/* Spotlight & Wiggle Preview Gate (Auto Capture Mode) */}
+      {stage === 'spotlight' && spotlightCapture && (
+        <div className="p-4 rounded-xl bg-primary/10 border-2 border-primary flex flex-col gap-3">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              {spotlightWiggleUrls.length > 0 && (
+                <img
+                  src={spotlightWiggleUrls[wiggleFrameIdx]}
+                  alt="Hologram wiggle preview"
+                  className="w-36 aspect-video object-cover rounded-lg border border-base-300 shadow"
+                />
+              )}
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="m-0 text-base font-bold">
+                    Spotlight: #{String(spotlightCapture.sequenceNumber).padStart(3, '0')}
+                  </h3>
+                  <span className="badge badge-primary font-mono">
+                    {spotlightPaused ? 'PAUSED' : `${spotlightRemainingSec}s`}
+                  </span>
+                  <span
+                    className={cls(
+                      'badge badge-xs font-semibold',
+                      isAutoBlocksUpload ? 'badge-info' : 'badge-ghost'
+                    )}
+                  >
+                    {isAutoBlocksUpload ? 'Will publish to Blocks' : 'Local only'}
+                  </span>
+                </div>
+                <p className="m-0 text-xs opacity-80 mt-1">
+                  Typing in any field below pauses the timer automatically.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                onClick={() => setSpotlightPaused((p) => !p)}
+              >
+                {spotlightPaused ? '▶ Resume Timer' : '⏸ Pause'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-success"
+                onClick={handleSpotlightKeepNow}
+              >
+                {isAutoBlocksUpload ? '✓ Keep & Publish' : '✓ Keep Local'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={handleSpotlightEdit}
+              >
+                ✎ Edit
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-error btn-outline"
+                onClick={handleSpotlightDiscard}
+              >
+                ✕ Discard &amp; Cancel
+              </button>
+            </div>
+          </div>
+
+          {/* Guest Metadata & Local Follow-up Notes */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-2 border-t border-primary/20">
+            <label className="form-control w-full">
+              <span className="label-text text-xs font-semibold mb-1">
+                Blocks Title Append <span className="opacity-60">(Public)</span>
+              </span>
+              <input
+                type="text"
+                className="input input-bordered input-sm w-full bg-base-100"
+                placeholder="e.g. Jeff and Sarah"
+                value={spotlightTitleAppend}
+                onFocus={() => setSpotlightPaused(true)}
+                onChange={(e) => {
+                  spotlightTitleAppendRef.current = e.target.value;
+                  setSpotlightTitleAppend(e.target.value);
+                  setSpotlightPaused(true);
+                }}
+              />
+            </label>
+
+            <label className="form-control w-full">
+              <span className="label-text text-xs font-semibold mb-1">
+                Blocks Description <span className="opacity-60">(Public)</span>
+              </span>
+              <input
+                type="text"
+                className="input input-bordered input-sm w-full bg-base-100"
+                placeholder={`Captured at ${event.name}`}
+                value={spotlightDescription}
+                onFocus={() => setSpotlightPaused(true)}
+                onChange={(e) => {
+                  spotlightDescriptionRef.current = e.target.value;
+                  setSpotlightDescription(e.target.value);
+                  setSpotlightPaused(true);
+                }}
+              />
+            </label>
+
+            <label className="form-control w-full">
+              <span className="label-text text-xs font-semibold mb-1">
+                Private Notes <span className="text-warning">(Local Only)</span>
+              </span>
+              <input
+                type="text"
+                className="input input-bordered input-sm w-full bg-base-100"
+                placeholder="e.g. jeff@gmail.com"
+                value={spotlightPrivateNotes}
+                onFocus={() => setSpotlightPaused(true)}
+                onChange={(e) => {
+                  spotlightPrivateNotesRef.current = e.target.value;
+                  setSpotlightPrivateNotes(e.target.value);
+                  setSpotlightPaused(true);
+                }}
+              />
+            </label>
+          </div>
         </div>
       )}
+
+      {/* Live Camera Viewport */}
+      <div className="relative w-full aspect-video bg-black rounded-2xl overflow-hidden border border-base-300 shadow-lg">
+        <video
+          ref={videoRef}
+          muted
+          playsInline
+          className="w-full h-full object-contain"
+        />
+
+        {/* Top-left clickable mode badge */}
+        <div className="absolute top-3 left-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={stage !== 'idle'}
+            onClick={handleToggleCaptureMode}
+            title="Click to switch between Manual (90s) and Auto Capture Mode"
+            className={cls(
+              'badge font-mono text-xs font-bold px-3 py-2.5 shadow cursor-pointer',
+              isAutoCaptureMode ? 'badge-success' : 'badge-warning'
+            )}
+          >
+            {isAutoCaptureMode ? 'AUTO CAPTURE MODE' : 'MANUAL CAPTURE MODE (90s)'}
+          </button>
+          {!folderGranted && (
+            <span className="badge badge-error text-xs">Folder permission needed</span>
+          )}
+        </div>
+
+        {/* Framing Reticle Overlays */}
+        {showSafeGuides && (
+          <>
+            {Math.abs(event.aspectRatio - 16 / 9) < 0.01 && (
+              <div
+                className="absolute inset-y-0 left-1/2 -translate-x-1/2 border-2 border-dashed border-amber-400/70 pointer-events-none flex items-end justify-center pb-2"
+                style={{ width: '31.64%' }}
+              >
+                <span className="bg-black/70 text-amber-300 text-[10px] font-mono px-1.5 py-0.5 rounded">
+                  9:16 Go Safe Zone
+                </span>
+              </div>
+            )}
+            <div className="absolute inset-y-4 inset-x-[10%] border border-sky-400/35 pointer-events-none" />
+          </>
+        )}
+
+        {/* Center Countdown Overlay */}
+        {stage === 'countdown' && (
+          <div className="absolute inset-0 bg-black/50 flex items-center justify-center pointer-events-none">
+            <span className="text-8xl font-black text-white drop-shadow-lg">{countdown}</span>
+          </div>
+        )}
+
+        {/* Processing Overlay */}
+        {stage === 'processing' && (
+          <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center gap-3 pointer-events-none">
+            <span className="loading loading-spinner loading-lg text-primary" />
+            <p className="m-0 text-white font-bold text-lg">Stitching 48-View Hologram...</p>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <label className="cursor-pointer flex items-center gap-2 text-xs font-medium">
+          <input
+            type="checkbox"
+            className="checkbox checkbox-xs checkbox-primary"
+            checked={showSafeGuides}
+            onChange={(e) => setShowSafeGuides(e.target.checked)}
+          />
+          <span>Show Framing Guides</span>
+        </label>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {stage === 'idle' && latestCapture && (
+            <button
+              type="button"
+              className="btn btn-outline btn-primary"
+              onClick={() => onEditCapture(latestCapture)}
+            >
+              ✏️ Edit Last Capture (#{String(latestCapture.sequenceNumber).padStart(3, '0')})
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-primary btn-lg font-bold px-8"
+            disabled={stage !== 'idle' || !cameraReady}
+            onClick={triggerCaptureSequence}
+          >
+            📸 Start Capture (Spacebar)
+          </button>
+        </div>
+      </div>
     </div>
   );
 };

@@ -77,7 +77,7 @@ export function buildQuiltCanvas(
   const tileAspect = getQuiltTileAspect(firstFrame, cropRegion, targetAspectRatio);
 
   const frameHeight = Math.floor(FRAME_WIDTH / tileAspect);
-  const rows = Math.ceil(orderedFrames.length / COLS);
+  const rows = Math.max(1, Math.ceil(orderedFrames.length / COLS));
 
   const quiltCanvas = document.createElement('canvas');
   quiltCanvas.width = COLS * FRAME_WIDTH;
@@ -430,6 +430,54 @@ export async function buildLogoSplashQuilt(
 }
 
 /**
+ * Resolves finite video duration even for Chrome MediaRecorder blobs whose header
+ * lacks duration metadata (video.duration === Infinity).
+ */
+function resolveVideoDuration(video: HTMLVideoElement): Promise<number> {
+  if (Number.isFinite(video.duration) && video.duration > 0) {
+    return Promise.resolve(video.duration);
+  }
+
+  return new Promise<number>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      video.removeEventListener('durationchange', onDurationReady);
+      video.removeEventListener('timeupdate', onDurationReady);
+      video.removeEventListener('seeked', onSeeked);
+      const resolved =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : video.currentTime > 0
+            ? video.currentTime
+            : 3.0;
+      resolve(resolved);
+    };
+
+    const onDurationReady = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        finish();
+      }
+    };
+
+    const onSeeked = () => finish();
+
+    video.addEventListener('durationchange', onDurationReady);
+    video.addEventListener('timeupdate', onDurationReady);
+    video.addEventListener('seeked', onSeeked);
+
+    try {
+      video.currentTime = 1e101;
+    } catch {
+      finish();
+    }
+
+    window.setTimeout(finish, 1500);
+  });
+}
+
+/**
  * Decodes a video Blob/File into evenly spaced HTMLCanvasElement views within [trimStartSec, duration - trimEndSec].
  */
 export async function extractFramesFromVideoBlob(
@@ -455,7 +503,7 @@ export async function extractFramesFromVideoBlob(
       video.onerror = () => reject(new Error('Unable to load recorded video metadata'));
     });
 
-    const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 3.0;
+    const durationSec = await resolveVideoDuration(video);
     const safeStart = Math.min(Math.max(0, trimStartSec), Math.max(0, durationSec - 0.2));
     const safeEnd = Math.max(safeStart + 0.1, durationSec - Math.max(0, trimEndSec));
     const span = safeEnd - safeStart;
@@ -463,7 +511,7 @@ export async function extractFramesFromVideoBlob(
     const frames: HTMLCanvasElement[] = [];
     for (let i = 0; i < targetCount; i++) {
       const t = targetCount > 1 ? safeStart + (i / (targetCount - 1)) * span : safeStart;
-      await seekVideo(video, t);
+      await seekVideo(video, t, durationSec);
 
       const canvas = document.createElement('canvas');
       canvas.width = video.videoWidth || 1920;
@@ -479,9 +527,19 @@ export async function extractFramesFromVideoBlob(
   }
 }
 
-function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
+function seekVideo(
+  video: HTMLVideoElement,
+  timeSec: number,
+  knownDuration?: number
+): Promise<void> {
   return new Promise((resolve) => {
-    const target = Math.max(0, Math.min(timeSec, Math.max(0, (video.duration || 0) - 0.01)));
+    const dur =
+      knownDuration && Number.isFinite(knownDuration)
+        ? knownDuration
+        : Number.isFinite(video.duration)
+          ? video.duration
+          : 0;
+    const target = Math.max(0, Math.min(timeSec, Math.max(0, dur - 0.01)));
     if (Math.abs(video.currentTime - target) < 0.005) {
       resolve();
       return;

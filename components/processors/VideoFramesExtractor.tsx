@@ -1,6 +1,6 @@
 import styled from '@emotion/styled';
 import { Slider } from '@mui/material';
-import React, { FC, useState, useEffect, useRef } from 'react';
+import React, { FC, useEffect, useImperativeHandle, useRef, useState } from 'react';
 
 import { IconButton } from '@/components/common/IconButton';
 import { useProgress } from '@/components/editor/useProgress';
@@ -68,25 +68,83 @@ const StyledSlider = styled(Slider)<{ showcenter: string }>`
   }
 `;
 
+export interface VideoFramesExtractorHandle {
+  /**
+   * Ensures frames matching the current trim settings are extracted into useSequence.
+   * If already extracted for the current settings, resolves immediately with those frames.
+   * If unextracted changes exist, extracts now WITHOUT calling onDone (stays on current step).
+   */
+  ensureExtracted: () => Promise<HTMLCanvasElement[] | null>;
+}
+
 export interface VideoFramesExtractorProps {
-  activated?: boolean;
+  activated: boolean;
   onDone: () => void;
   initialFile?: File | null;
   hideFileInput?: boolean;
+  extractorRef?: React.Ref<VideoFramesExtractorHandle>;
 }
 
-export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: string } = ({
+const resolveVideoDuration = (video: HTMLVideoElement): Promise<number> => {
+  if (Number.isFinite(video.duration) && video.duration > 0) {
+    return Promise.resolve(video.duration);
+  }
+
+  return new Promise<number>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      video.removeEventListener('durationchange', onDurationReady);
+      video.removeEventListener('timeupdate', onDurationReady);
+      video.removeEventListener('seeked', onSeeked);
+      const resolved =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : video.currentTime > 0
+            ? video.currentTime
+            : 3.0;
+      resolve(resolved);
+    };
+
+    const onDurationReady = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        finish();
+      }
+    };
+
+    const onSeeked = () => finish();
+
+    video.addEventListener('durationchange', onDurationReady);
+    video.addEventListener('timeupdate', onDurationReady);
+    video.addEventListener('seeked', onSeeked);
+
+    try {
+      video.currentTime = 1e101;
+    } catch {
+      finish();
+    }
+
+    window.setTimeout(finish, 1500);
+  });
+};
+
+export const VideoFramesExtractor: ((
+  props: VideoFramesExtractorProps
+) => JSX.Element | null) & { title: string } = ({
   activated,
   onDone,
   initialFile,
   hideFileInput = false,
+  extractorRef,
 }) => {
   const { updateProgress } = useProgress();
-  const { sourceFrames, setSourceFrames, setFrames } = useSequence();
+  const { frames: sequenceFrames, sourceFrames, setSourceFrames, setFrames } = useSequence();
   const { setSourceInfo } = useSource();
 
   const inputRef = useRef<HTMLInputElement>(null);
   const sliderContainerRef = useRef<HTMLDivElement>(null);
+  const isDraggingThumbRef = useRef<boolean>(false);
   const [files, setFiles] = useState<FileList | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -98,12 +156,9 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [duration, setDuration] = useState(0);
 
-  // Expand Preview State
   const [isExpanded, setIsExpanded] = useState(false);
-
   const [showCenterControl, setShowCenterControl] = useState(false);
   const [showImbalanceWarning, setShowImbalanceWarning] = useState(false);
-
   const [blinkTimes, setBlinkTimes] = useState<number[]>([]);
 
   const [timeRange, setTimeRange] = useState<[number, number, number]>([0, 0, 0]);
@@ -117,11 +172,35 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
   const frameWidth = useRef(0);
   const frameHeight = useRef(0);
 
+  const lastExtractedSigRef = useRef<string>('');
+  const advanceAfterExtractRef = useRef<boolean>(true);
+  const pendingExtractResolversRef = useRef<Array<(frames: HTMLCanvasElement[] | null) => void>>([]);
+
+  const buildTrimSignature = (
+    range: [number, number, number],
+    centerMode: boolean,
+    blinks: number[]
+  ) =>
+    `${range[0].toFixed(4)}|${range[1].toFixed(4)}|${range[2].toFixed(4)}|${centerMode}|${blinks
+      .map((b) => b.toFixed(3))
+      .join(',')}`;
+
   const createFrame = () => {
     return drawSourceToCanvas(videoRef.current!, frameWidth.current, frameHeight.current);
   };
 
-  // Reset internal state cleanly when user clicks "+" to start over (only when no initialFile is passed)
+  useEffect(() => {
+    const clearThumbDrag = () => {
+      isDraggingThumbRef.current = false;
+    };
+    window.addEventListener('pointerup', clearThumbDrag);
+    window.addEventListener('pointercancel', clearThumbDrag);
+    return () => {
+      window.removeEventListener('pointerup', clearThumbDrag);
+      window.removeEventListener('pointercancel', clearThumbDrag);
+    };
+  }, []);
+
   useEffect(() => {
     if (!initialFile && activated && (!sourceFrames || sourceFrames.length === 0)) {
       setIsLoaded(false);
@@ -133,6 +212,7 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
       setBlinkTimes([]);
       setTimeRange([0, 0, 0]);
       timeRangeRef.current = [0, 0, 0];
+      lastExtractedSigRef.current = '';
       if (inputRef.current) {
         inputRef.current.value = '';
       }
@@ -143,110 +223,113 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
     }
   }, [activated, sourceFrames, initialFile]);
 
-  const onVideoMetadataLoaded = () => {
-    const videoDuration = videoRef.current!.duration;
+  const onVideoMetadataLoaded = async () => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const videoDuration = await resolveVideoDuration(video);
+    if (!videoRef.current) return;
+
     setDuration(videoDuration);
 
     const mid = videoDuration / 2;
     const initialRange: [number, number, number] = [0, mid, videoDuration];
     setTimeRange(initialRange);
     timeRangeRef.current = initialRange;
+    setCurrentTime(mid);
     setIsLoaded(true);
 
-    const { videoWidth, videoHeight } = videoRef.current!;
+    const { videoWidth, videoHeight } = videoRef.current;
     frameWidth.current = Math.floor(Math.min(videoWidth, maxFrameWidth));
     frameHeight.current = Math.floor((frameWidth.current / videoWidth) * videoHeight);
 
-    if (videoRef.current) {
-      videoRef.current.currentTime = mid;
-      videoRef.current.playbackRate = playbackSpeed;
-    }
-  };
-
-  const togglePlay = () => {
-    if (!videoRef.current) return;
-    if (isPlaying) {
-      videoRef.current.pause();
-      setIsPlaying(false);
-    } else {
-      const [start, , end] = timeRangeRef.current;
-      if (videoRef.current.currentTime >= end || videoRef.current.currentTime < start) {
-        videoRef.current.currentTime = start;
-      }
-      videoRef.current.playbackRate = playbackSpeed;
-      videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
-    }
-  };
-
-  const cycleSpeed = () => {
-    const speeds = [1, 1.25, 1.5, 2];
-    const nextSpeed = speeds[(speeds.indexOf(playbackSpeed) + 1) % speeds.length];
-    setPlaybackSpeed(nextSpeed);
-    if (videoRef.current) {
-      videoRef.current.playbackRate = nextSpeed;
-    }
+    videoRef.current.currentTime = mid;
+    videoRef.current.playbackRate = playbackSpeed;
   };
 
   const handleTimeUpdate = () => {
-    if (processing || !videoRef.current) return;
+    if (processing || !isLoaded || !videoRef.current) return;
 
     const [start, , end] = timeRangeRef.current;
     const cur = videoRef.current.currentTime;
     setCurrentTime(cur);
 
-    if (cur >= end) {
-      if (isPlaying) {
-        videoRef.current.currentTime = start;
-      } else {
-        videoRef.current.currentTime = end;
-      }
+    if (isPlaying && cur >= end) {
+      videoRef.current.currentTime = start;
     }
   };
 
-  const handleTrackMouseDownCapture = (e: React.MouseEvent<HTMLDivElement>) => {
+  const togglePlay = () => {
+    if (!videoRef.current || !isLoaded) return;
+    if (isPlaying) {
+      videoRef.current.pause();
+      setIsPlaying(false);
+    } else {
+      const [start, , end] = timeRangeRef.current;
+      if (videoRef.current.currentTime < start || videoRef.current.currentTime >= end) {
+        videoRef.current.currentTime = start;
+      }
+      videoRef.current.playbackRate = playbackSpeed;
+      videoRef.current.play();
+      setIsPlaying(true);
+    }
+  };
+
+  const changeSpeed = (speed: number) => {
+    setPlaybackSpeed(speed);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = speed;
+    }
+  };
+
+  const scrubPlayheadToClientX = (clientX: number) => {
+    if (!sliderContainerRef.current || duration <= 0 || !videoRef.current) return;
+    const rect = sliderContainerRef.current.getBoundingClientRect();
+    const percentage = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const clickedTime = percentage * duration;
+
+    if (isPlaying) {
+      videoRef.current.pause();
+      setIsPlaying(false);
+    }
+    videoRef.current.currentTime = clickedTime;
+    setCurrentTime(clickedTime);
+  };
+
+  const handleTrackPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
     if (target.classList.contains('MuiSlider-thumb') || target.closest('.MuiSlider-thumb')) {
+      isDraggingThumbRef.current = true;
       return;
     }
 
     e.stopPropagation();
+    e.preventDefault();
+    isDraggingThumbRef.current = false;
 
-    if (!sliderContainerRef.current || duration <= 0) return;
+    scrubPlayheadToClientX(e.clientX);
 
-    const rect = sliderContainerRef.current.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const percentage = Math.max(0, Math.min(1, clickX / rect.width));
-    const clickedTime = percentage * duration;
-
-    if (videoRef.current) {
-      if (isPlaying) {
-        videoRef.current.pause();
-        setIsPlaying(false);
-      }
-      videoRef.current.currentTime = clickedTime;
-      setCurrentTime(clickedTime);
-    }
+    const onPointerMove = (moveEvt: PointerEvent) => {
+      scrubPlayheadToClientX(moveEvt.clientX);
+    };
+    const onPointerUp = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
   };
 
-  const handleSliderChange = (newValues: number[], activeThumb: number) => {
+  const handleSliderChange = (_: Event, newValue: number | number[], activeThumb: number) => {
+    if (!isDraggingThumbRef.current || !Array.isArray(newValue)) return;
+
     if (videoRef.current && isPlaying) {
       videoRef.current.pause();
       setIsPlaying(false);
     }
 
-    if (!showCenterControl) {
-      const [newStart, newEnd] = newValues as [number, number];
-      const newCenter = (newStart + newEnd) / 2;
-      const updatedRange: [number, number, number] = [newStart, newCenter, newEnd];
-      setTimeRange(updatedRange);
-      timeRangeRef.current = updatedRange;
-
-      if (videoRef.current) {
-        videoRef.current.currentTime = activeThumb === 0 ? newStart : newEnd;
-      }
-    } else {
-      let [start, middle, end] = newValues as [number, number, number];
-
+    if (showCenterControl && newValue.length === 3) {
+      let [start, middle, end] = newValue as [number, number, number];
       if (activeThumb === 0) {
         if (start > middle) middle = start;
         if (middle > end) end = middle;
@@ -260,28 +343,18 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
         if (middle < start) start = middle;
         if (videoRef.current) videoRef.current.currentTime = end;
       }
-
-      const updatedRange: [number, number, number] = [start, middle, end];
-      setTimeRange(updatedRange);
-      timeRangeRef.current = updatedRange;
+      const updated: [number, number, number] = [start, middle, end];
+      setTimeRange(updated);
+      timeRangeRef.current = updated;
+    } else if (newValue.length >= 2) {
+      const mid = (newValue[0] + newValue[1]) / 2;
+      const updated: [number, number, number] = [newValue[0], mid, newValue[1]];
+      setTimeRange(updated);
+      timeRangeRef.current = updated;
+      if (videoRef.current) {
+        videoRef.current.currentTime = activeThumb === 0 ? newValue[0] : newValue[1];
+      }
     }
-  };
-
-  const isCurrentFrameBlink = blinkTimes.some((b) => Math.abs(b - currentTime) < 0.08);
-
-  const toggleBlinkFlag = () => {
-    if (!videoRef.current) return;
-    const cur = videoRef.current.currentTime;
-
-    if (isCurrentFrameBlink) {
-      setBlinkTimes((prev) => prev.filter((b) => Math.abs(b - cur) >= 0.08));
-    } else {
-      setBlinkTimes((prev) => [...prev, cur].sort((a, b) => a - b));
-    }
-  };
-
-  const removeBlinkTime = (targetTime: number) => {
-    setBlinkTimes((prev) => prev.filter((b) => Math.abs(b - targetTime) >= 0.02));
   };
 
   const setAsCenterView = () => {
@@ -329,32 +402,24 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
       setIsPlaying(false);
     }
 
-    const newTime = Math.max(0, Math.min(duration, videoRef.current.currentTime + deltaFrames * FRAME_STEP));
+    const newTime = Math.max(
+      0,
+      Math.min(duration, videoRef.current.currentTime + deltaFrames * FRAME_STEP)
+    );
     videoRef.current.currentTime = newTime;
+    setCurrentTime(newTime);
   };
 
-  const handleConfirmClick = () => {
-    const [start, center, end] = timeRangeRef.current;
-    const leftSec = center - start;
-    const rightSec = end - center;
-    const isImbalanced = Math.abs(leftSec - rightSec) > 0.3;
-
-    if (showCenterControl && isImbalanced) {
-      setShowImbalanceWarning(true);
-    } else {
-      startExtraction(timeRangeRef.current);
-    }
-  };
-
-  const handleBalanceAndExtract = () => {
-    setShowImbalanceWarning(false);
-    const balancedRange = equalizeDurations();
-    startExtraction(balancedRange);
-  };
-
-  const handleExtractImbalanced = () => {
-    setShowImbalanceWarning(false);
-    startExtraction(timeRangeRef.current);
+  const toggleBlinkAtCurrentTime = () => {
+    if (!videoRef.current) return;
+    const cur = videoRef.current.currentTime;
+    setBlinkTimes((prev) => {
+      const existing = prev.findIndex((b) => Math.abs(b - cur) < 0.08);
+      if (existing >= 0) {
+        return prev.filter((_, idx) => idx !== existing);
+      }
+      return [...prev, cur];
+    });
   };
 
   const applyBlinkMicroShift = (rawTime: number): number => {
@@ -375,18 +440,18 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
     return rawTime;
   };
 
-  const startExtraction = (rangeToUse = timeRangeRef.current) => {
+  const startExtraction = (rangeToUse = timeRangeRef.current, shouldAdvance = true) => {
+    if (!videoRef.current || !isLoaded) return;
+    advanceAfterExtractRef.current = shouldAdvance;
     setProcessing(true);
     setIsPlaying(false);
-    if (videoRef.current) {
-      videoRef.current.pause();
-      videoRef.current.playbackRate = 1.0;
-    }
+    videoRef.current.pause();
+    videoRef.current.playbackRate = 1.0;
     setVideoFrames(NoFrames);
 
     timeRangeRef.current = rangeToUse;
-    const [startTime, centerTime, endTime] = rangeToUse;
-    const totalDuration = endTime - startTime;
+    const [startTime, , endTime] = rangeToUse;
+    const totalDuration = Math.max(0.1, endTime - startTime);
 
     const totalFramesInSegment = Math.floor(totalDuration * ASSUMED_FPS);
     const numberOfFramesToExtract = Math.ceil(totalFramesInSegment / COLS) * COLS;
@@ -396,7 +461,66 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
     updateProgress(0, 'Extracting video frames ...');
 
     const initialSeek = applyBlinkMicroShift(startTime);
-    videoRef.current!.currentTime = initialSeek;
+    videoRef.current.currentTime = initialSeek;
+  };
+
+  useImperativeHandle(extractorRef, () => ({
+    ensureExtracted: () => {
+      return new Promise<HTMLCanvasElement[] | null>((resolve) => {
+        if (!isLoaded || !videoRef.current) {
+          resolve(sequenceFrames && sequenceFrames.length > 0 ? sequenceFrames : null);
+          return;
+        }
+
+        const currentSig = buildTrimSignature(timeRangeRef.current, showCenterControl, blinkTimes);
+        if (
+          lastExtractedSigRef.current === currentSig &&
+          sequenceFrames &&
+          sequenceFrames.length > 0
+        ) {
+          resolve(sequenceFrames);
+          return;
+        }
+
+        pendingExtractResolversRef.current.push(resolve);
+        startExtraction(timeRangeRef.current, false);
+      });
+    },
+  }));
+
+  const handleConfirmClick = () => {
+    const currentSig = buildTrimSignature(timeRangeRef.current, showCenterControl, blinkTimes);
+
+    if (
+      lastExtractedSigRef.current === currentSig &&
+      sequenceFrames &&
+      sequenceFrames.length > 0
+    ) {
+      onDone();
+      return;
+    }
+
+    const [start, center, end] = timeRangeRef.current;
+    const leftSec = center - start;
+    const rightSec = end - center;
+    const isImbalanced = Math.abs(leftSec - rightSec) > 0.3;
+
+    if (showCenterControl && isImbalanced) {
+      setShowImbalanceWarning(true);
+    } else {
+      startExtraction(timeRangeRef.current, true);
+    }
+  };
+
+  const handleBalanceAndExtract = () => {
+    setShowImbalanceWarning(false);
+    const balancedRange = equalizeDurations();
+    startExtraction(balancedRange, true);
+  };
+
+  const handleExtractImbalanced = () => {
+    setShowImbalanceWarning(false);
+    startExtraction(timeRangeRef.current, true);
   };
 
   const onVideoSeeked = () => {
@@ -404,7 +528,7 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
 
     setTimeout(() => {
       const frame = createFrame();
-      setVideoFrames((frames) => [...frames, frame]);
+      setVideoFrames((prev) => [...prev, frame]);
 
       const [startTime, centerTime, endTime] = timeRangeRef.current;
       const totalFrames = expectedNumberOfFrames.current;
@@ -454,6 +578,7 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
     setShowImbalanceWarning(false);
     setBlinkTimes([]);
     setVideoFrames(NoFrames);
+    lastExtractedSigRef.current = '';
 
     const url = URL.createObjectURL(activeFile);
     if (videoRef.current) {
@@ -461,36 +586,51 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
     }
 
     setSourceInfo({ title: activeFile.name, sourceType: 'file' });
-  }, [files, initialFile, activated]);
+  }, [files, initialFile, activated, setSourceInfo]);
+
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
 
   useEffect(() => {
-    if (
-      videoFrames.length > 0 &&
-      videoFrames.length >= expectedNumberOfFrames.current
-    ) {
+    if (videoFrames.length > 0 && videoFrames.length >= expectedNumberOfFrames.current) {
+      lastExtractedSigRef.current = buildTrimSignature(
+        timeRangeRef.current,
+        showCenterControl,
+        blinkTimes
+      );
       setSourceFrames(videoFrames);
       setFrames(videoFrames);
-      onDone();
+      setVideoFrames(NoFrames);
+
+      const resolvers = pendingExtractResolversRef.current.splice(0);
+      resolvers.forEach((fn) => fn(videoFrames));
+
+      if (advanceAfterExtractRef.current) {
+        advanceAfterExtractRef.current = false;
+        onDoneRef.current();
+      }
     }
-  }, [videoFrames]);
-
-  if (!activated) return null;
-
+  }, [videoFrames, showCenterControl, blinkTimes, setSourceFrames, setFrames]);
   const currentFrameNum = Math.floor(currentTime * ASSUMED_FPS);
   const totalVideoFrames = Math.floor(duration * ASSUMED_FPS);
   const selectedDuration = (timeRange[2] - timeRange[0]).toFixed(2);
-  const playheadPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
+  const playheadPercent =
+    duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
 
   const leftSec = (timeRange[1] - timeRange[0]).toFixed(2);
   const rightSec = (timeRange[2] - timeRange[1]).toFixed(2);
   const isSpeedImbalanced = Math.abs(parseFloat(leftSec) - parseFloat(rightSec)) > 0.3;
 
-  const sliderValues = showCenterControl
-    ? timeRange
-    : [timeRange[0], timeRange[2]];
+  const sliderValues = showCenterControl ? timeRange : [timeRange[0], timeRange[2]];
+  const currentSig = buildTrimSignature(timeRange, showCenterControl, blinkTimes);
+  const hasUnextractedChanges =
+    lastExtractedSigRef.current !== currentSig || !sequenceFrames || sequenceFrames.length === 0;
 
   return (
-    <div className="flex flex-col items-center md:items-start gap-3 max-w-full">
+    <div
+      className="flex flex-col items-center md:items-start gap-3 max-w-full"
+      style={{ display: activated ? 'flex' : 'none' }}
+    >
       {!hideFileInput && (
         <>
           <h2>Please select a video file</h2>
@@ -505,306 +645,199 @@ export const VideoFramesExtractor: FC<VideoFramesExtractorProps> & { title: stri
         </>
       )}
 
-      {/* Dynamic Container Width (max-w-xl normally, max-w-4xl when expanded) */}
+      {/* Video Player */}
       <div
-        className={`relative flex flex-col items-center w-full transition-all duration-300 ${
-          isExpanded ? 'max-w-4xl' : 'max-w-xl'
-        }`}
+        className={`relative bg-black rounded-lg overflow-hidden border border-base-300 transition-all ${
+          isExpanded ? 'w-full max-w-4xl' : 'w-full max-w-2xl'
+        } ${isLoaded ? 'block' : 'hidden'}`}
       >
-        {isLoaded && !processing && (
-          <button
-            type="button"
-            className={`absolute top-2 right-2 z-20 btn btn-xs shadow-md transition-all ${
-              isExpanded
-                ? 'btn-accent font-bold'
-                : 'btn-neutral opacity-80 hover:opacity-100'
-            }`}
-            onClick={() => setIsExpanded(!isExpanded)}
-            title="Expand video preview size for inspecting facial details and blinks"
-          >
-            {isExpanded ? '📺 Standard View' : '📺 Expand Preview'}
-          </button>
-        )}
-
         <video
           ref={videoRef}
           muted
           playsInline
-          controls={false}
-          className={`rounded-xl border border-base-300 w-auto transition-all duration-300 ${
-            isLoaded ? 'block shadow-sm' : 'hidden'
-          } ${isExpanded ? 'max-h-[75vh] max-w-full' : 'max-h-80 max-w-full'}`}
+          className="w-full max-h-[60vh] object-contain mx-auto"
           onLoadedMetadata={onVideoMetadataLoaded}
           onTimeUpdate={handleTimeUpdate}
           onSeeked={onVideoSeeked}
-          onEnded={() => setIsPlaying(false)}
         />
 
-        {/* Extraction Progress Overlay */}
-        {processing && (
-          <div className="absolute inset-0 bg-base-300/90 backdrop-blur-sm rounded-xl flex flex-col items-center justify-center p-6 gap-3 z-30">
-            <span className="loading loading-spinner loading-lg text-primary" />
-            <div className="text-center">
-              <p className="font-semibold text-sm">Extracting Spatial Quilt Frames...</p>
-              <p className="text-xs opacity-75 mt-1 font-mono">
-                Frame {frameIndexRef.current + 1} / {expectedNumberOfFrames.current}
-              </p>
-            </div>
-          </div>
-        )}
+        <button
+          type="button"
+          className="btn btn-xs btn-ghost bg-black/60 text-white absolute top-2 right-2"
+          onClick={() => setIsExpanded((e) => !e)}
+        >
+          {isExpanded ? 'Compact' : 'Expand'}
+        </button>
       </div>
 
-      {/* Main Control Card (Matches container width) */}
-      {isLoaded && !processing && (
-        <div
-          className={`w-full flex flex-col gap-3 p-4 bg-base-200/60 rounded-xl border border-base-300 shadow-sm transition-all duration-300 ${
-            isExpanded ? 'max-w-4xl' : 'max-w-xl'
-          }`}
-        >
-          {/* Top Status Header */}
-          <div className="flex items-center justify-between text-sm font-semibold">
-            <span className="flex items-center gap-2">
-              <span>Frame:</span>
-              <span className="badge badge-primary font-mono">{currentFrameNum} / {totalVideoFrames}</span>
-              {blinkTimes.length > 0 && (
-                <span className="badge badge-warning text-[10px] gap-1 font-sans">
-                  👁️ {blinkTimes.length} {blinkTimes.length === 1 ? 'Blink' : 'Blinks'} Flagged
-                </span>
-              )}
-            </span>
-
-            <div className="flex items-center gap-3">
-              {showCenterControl && (
-                <span className="text-xs opacity-75 font-mono">
-                  L: <strong>{leftSec}s</strong> | R: <strong>{rightSec}s</strong>
-                </span>
-              )}
-              <span className="text-xs opacity-75">
-                Clip: <strong>{selectedDuration}s</strong> ({Math.round(parseFloat(selectedDuration) * ASSUMED_FPS)} frames)
-              </span>
-            </div>
-          </div>
-
-          {/* Range Slider Track with Playhead & Blink Markers */}
-          <div
-            ref={sliderContainerRef}
-            className="relative px-2 py-1 cursor-pointer"
-            onMouseDownCapture={handleTrackMouseDownCapture}
-          >
-            {/* Red Playhead Line Overlay */}
-            <div
-              className="absolute top-1 bottom-1 w-0.5 bg-red-500 z-10 pointer-events-none transition-all duration-75 shadow-sm"
-              style={{ left: `calc(${playheadPercent}% + 8px - ${playheadPercent * 0.16}px)` }}
-            />
-
-            {/* Amber Blink Markers Overlay */}
-            {blinkTimes.map((bTime, idx) => {
-              const bPct = duration > 0 ? (bTime / duration) * 100 : 0;
-              return (
-                <div
-                  key={idx}
-                  className="absolute top-1 bottom-1 w-1 bg-amber-500 z-10 pointer-events-auto rounded-full shadow-sm hover:scale-125 transition-transform"
-                  style={{ left: `calc(${bPct}% + 8px - ${bPct * 0.16}px)` }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeBlinkTime(bTime);
-                  }}
-                  title={`Flagged Blink at ${bTime.toFixed(2)}s (Click to unflag)`}
-                />
-              );
-            })}
-
-            <StyledSlider
-              showcenter={showCenterControl ? 'true' : 'false'}
-              value={sliderValues}
-              onChange={(e, val, activeThumb) => handleSliderChange(val as number[], activeThumb)}
-              min={0}
-              max={duration}
-              step={0.01}
-              valueLabelDisplay="auto"
-              valueLabelFormat={(v, idx) => {
-                if (!showCenterControl) {
-                  const labelType = idx === 0 ? 'Start' : 'End';
-                  return `${labelType}: ${v.toFixed(2)}s (F${Math.floor(v * ASSUMED_FPS)})`;
-                }
-                const labelType = idx === 1 ? 'Center 🎯' : idx === 0 ? 'Start' : 'End';
-                return `${labelType}: ${v.toFixed(2)}s (F${Math.floor(v * ASSUMED_FPS)})`;
-              }}
-            />
-          </div>
-
-          {/* Row 1: Primary Transport Controls */}
-          <div className="flex items-center justify-between gap-2 pt-1 border-b border-base-300 pb-3">
-            {/* Step & Blink Controls */}
+      {isLoaded && (
+        <div className="w-full max-w-3xl flex flex-col gap-3 bg-base-200/70 p-4 rounded-xl border border-base-300">
+          {/* Transport & Frame Step Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost border border-base-300"
-                  onClick={() => stepFrame(-1)}
-                  title="Step Back 1 Frame"
-                >
-                  ◀ -1
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost border border-base-300"
-                  onClick={() => stepFrame(1)}
-                  title="Step Forward 1 Frame"
-                >
-                  +1 ▶
-                </button>
-              </div>
-
               <button
                 type="button"
-                className={`btn btn-xs ${
-                  isCurrentFrameBlink
-                    ? 'btn-error text-white font-bold'
-                    : 'btn-ghost border border-base-300 opacity-80 hover:opacity-100'
-                }`}
-                onClick={toggleBlinkFlag}
-                title={
-                  isCurrentFrameBlink
-                    ? 'Unflag blink at current frame'
-                    : 'Flag peak blink frame to prevent closed eyes in extraction'
-                }
-              >
-                {isCurrentFrameBlink ? '❌ Unflag Blink' : '👁️ Flag Blink'}
-              </button>
-            </div>
-
-            {/* Play & Speed */}
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className={`btn btn-sm ${isPlaying ? 'btn-warning' : 'btn-primary'} gap-1 min-w-[5.5rem]`}
+                className="btn btn-sm btn-primary"
+                disabled={processing}
                 onClick={togglePlay}
               >
                 {isPlaying ? '⏸ Pause' : '▶ Play'}
               </button>
               <button
                 type="button"
-                className="btn btn-sm btn-ghost border border-base-300 font-mono text-xs"
-                onClick={cycleSpeed}
-                title="Change Playback Speed"
+                className="btn btn-sm btn-outline"
+                disabled={processing}
+                onClick={() => stepFrame(-1)}
               >
-                {playbackSpeed}x
+                ◀ -1f
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                disabled={processing}
+                onClick={() => stepFrame(1)}
+              >
+                +1f ▶
+              </button>
+              {[0.5, 1, 2].map((spd) => (
+                <button
+                  key={spd}
+                  type="button"
+                  className={`btn btn-xs ${playbackSpeed === spd ? 'btn-secondary' : 'btn-ghost'}`}
+                  onClick={() => changeSpeed(spd)}
+                >
+                  {spd}x
+                </button>
+              ))}
+            </div>
+
+            <div className="text-xs font-mono opacity-80">
+              {currentTime.toFixed(2)}s / {duration.toFixed(2)}s (Frame {currentFrameNum}/
+              {totalVideoFrames}) • Segment: <strong>{selectedDuration}s</strong>
+            </div>
+          </div>
+
+          {/* Range Slider with Click/Drag Yellow Playhead Scrubbing */}
+          <div className="px-2 pt-3 pb-1">
+            <div
+              ref={sliderContainerRef}
+              onPointerDownCapture={handleTrackPointerDownCapture}
+              className="relative w-full select-none touch-none cursor-pointer"
+            >
+              {duration > 0 && (
+                <div
+                  className="absolute -top-2 -bottom-2 w-0.5 bg-amber-400 pointer-events-none z-10 shadow-[0_0_6px_rgba(251,191,36,0.9)]"
+                  style={{ left: `${playheadPercent}%` }}
+                />
+              )}
+              <StyledSlider
+                showcenter={showCenterControl ? 'true' : 'false'}
+                value={sliderValues}
+                min={0}
+                max={duration || 1}
+                step={0.01}
+                disabled={processing}
+                valueLabelDisplay="auto"
+                valueLabelFormat={(v) => `${v.toFixed(2)}s`}
+                onChange={handleSliderChange}
+              />
+            </div>
+          </div>
+
+          {/* Center-View & Blink Avoidance Tools */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="cursor-pointer flex items-center gap-1.5 font-medium">
+                <input
+                  type="checkbox"
+                  className="checkbox checkbox-xs checkbox-warning"
+                  checked={showCenterControl}
+                  onChange={(e) => setShowCenterControl(e.target.checked)}
+                />
+                <span>Center-View Anchor</span>
+              </label>
+
+              {showCenterControl && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-warning btn-outline"
+                    onClick={setAsCenterView}
+                  >
+                    Set Center Here
+                  </button>
+                  <button type="button" className="btn btn-xs btn-ghost" onClick={jumpToCenter}>
+                    Jump to Center
+                  </button>
+                  {isSpeedImbalanced && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-info btn-outline"
+                      onClick={equalizeDurations}
+                    >
+                      Balance L/R ({leftSec}s vs {rightSec}s)
+                    </button>
+                  )}
+                </>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={toggleBlinkAtCurrentTime}
+              >
+                👁 Flag Blink ({blinkTimes.length})
               </button>
             </div>
 
-            {/* Confirm Button */}
-            <IconButton
-              iconType="tick"
-              buttonClassName="btn-success btn-sm"
-              onClick={handleConfirmClick}
-            />
+            <div className="flex items-center gap-2">
+              {hasUnextractedChanges ? (
+                <span className="text-[11px] text-warning font-medium">
+                  New trim range ready to extract
+                </span>
+              ) : (
+                <span className="text-[11px] text-success font-medium">
+                  ✓ {sequenceFrames?.length} frames extracted
+                </span>
+              )}
+
+              <IconButton
+                tooltip={
+                  hasUnextractedChanges
+                    ? 'Extract frames & continue to Focus'
+                    : 'Continue to Focus / Parallax'
+                }
+                iconType="tick"
+                buttonClassName="btn-success"
+                disabled={processing}
+                onClick={handleConfirmClick}
+              />
+            </div>
           </div>
 
-          {/* Imbalance Warning Prompt Banner */}
           {showImbalanceWarning && (
-            <div className="p-3 bg-amber-500/15 border border-amber-500/40 rounded-lg flex flex-col gap-2">
-              <div className="flex items-start gap-2 text-xs font-medium text-amber-900 dark:text-amber-200">
-                <span className="text-base leading-none">⚠️</span>
-                <span>
-                  <strong>Unbalanced Panning Speed:</strong> Left side ({leftSec}s) and Right side ({rightSec}s) have unequal durations. This may cause motion blur on one side of your hologram.
-                </span>
-              </div>
-              <div className="flex items-center justify-end gap-2 pt-1">
+            <div className="p-3 rounded-lg bg-warning/15 border border-warning flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span>
+                Left ({leftSec}s) and right ({rightSec}s) durations differ—balance around center view?
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-warning"
+                  onClick={handleBalanceAndExtract}
+                >
+                  Balance &amp; Extract
+                </button>
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
-                  onClick={() => setShowImbalanceWarning(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost border border-amber-500/40 text-amber-900 dark:text-amber-200"
                   onClick={handleExtractImbalanced}
                 >
-                  Extract Anyway
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-xs bg-amber-500 hover:bg-amber-600 text-slate-950 border-none font-bold shadow-sm"
-                  onClick={handleBalanceAndExtract}
-                >
-                  ⚖️ Balance & Extract
+                  Extract As-Is
                 </button>
               </div>
             </div>
           )}
-
-          {/* Row 2: Center View Toggle & Tooltip */}
-          <div className="flex flex-col gap-2 pt-0.5">
-            <div className="flex items-center gap-2 select-none">
-              <label className="cursor-pointer flex items-center gap-2 text-xs font-semibold opacity-90 hover:opacity-100">
-                <input
-                  type="checkbox"
-                  className="checkbox checkbox-xs checkbox-primary"
-                  checked={showCenterControl}
-                  onChange={(e) => {
-                    setShowCenterControl(e.target.checked);
-                    if (!e.target.checked) setShowImbalanceWarning(false);
-                  }}
-                />
-                <span>Adjust Center Frame (Advanced)</span>
-              </label>
-
-              <div
-                className="tooltip tooltip-right font-normal text-xs"
-                data-tip="Locks your subject as the head-on view when they aren't centered in the video clip, keeping depth smooth and balanced."
-              >
-                <span className="cursor-help opacity-60 hover:opacity-100 text-xs">ℹ️</span>
-              </div>
-            </div>
-
-            {/* Unified Inset Toolbar */}
-            {showCenterControl && (
-              <div className="flex items-center justify-between gap-2 p-2.5 bg-amber-500/10 rounded-lg border border-amber-500/20">
-                <span className="text-xs font-semibold text-amber-600 dark:text-amber-400">
-                  Center Tools:
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-xs bg-amber-500 hover:bg-amber-600 text-slate-950 border-none font-semibold shadow-sm"
-                    onClick={setAsCenterView}
-                    title="Lock current frame on screen as Center View 🎯"
-                  >
-                    🎯 Set Center
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`btn btn-xs font-semibold ${
-                      isSpeedImbalanced
-                        ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-100 border border-amber-500/40 animate-pulse'
-                        : 'btn-ghost opacity-50 cursor-default'
-                    }`}
-                    onClick={isSpeedImbalanced ? equalizeDurations : undefined}
-                    title={
-                      isSpeedImbalanced
-                        ? 'Balance Left and Right clip durations to ensure uniform panning speed'
-                        : 'Clip is balanced!'
-                    }
-                  >
-                    {isSpeedImbalanced ? '⚖️ Balance Trim' : 'Balanced ✓'}
-                  </button>
-
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost border border-amber-500/30 text-amber-900 dark:text-amber-100 hover:bg-amber-500/20 font-medium"
-                    onClick={jumpToCenter}
-                    title="View Center Frame"
-                  >
-                    👁 View Center
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
         </div>
       )}
     </div>

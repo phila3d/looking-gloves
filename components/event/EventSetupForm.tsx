@@ -54,7 +54,7 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
   // Hybrid automation presets (booleans + numeric offsets)
   const [autoTrim, setAutoTrim] = useState<boolean>(initialEvent?.autoTrim ?? true);
   const [passDurationSec, setPassDurationSec] = useState<number>(
-    initialEvent?.passDurationSec ?? 3.0
+    initialEvent?.passDurationSec ?? 31
   );
   const [trimStartSec, setTrimStartSec] = useState<number>(initialEvent?.trimStartSec ?? 0.3);
   const [trimEndSec, setTrimEndSec] = useState<number>(initialEvent?.trimEndSec ?? 0.3);
@@ -510,7 +510,7 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
                 type="number"
                 step="0.1"
                 min="1"
-                max="15"
+                max="60"
                 className="input input-bordered input-sm font-mono"
                 value={passDurationSec}
                 onChange={(e) => setPassDurationSec(parseFloat(e.target.value) || 3.0)}

@@ -50,7 +50,7 @@ export const PageContainer: FC<PageContainerProps> = ({
           )}
           {title && (
             <title>
-              {PRODUCT_NAME_SHORT} - {title}
+              {`${PRODUCT_NAME_SHORT} - ${title}`}
             </title>
           )}
         </Head>

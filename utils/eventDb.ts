@@ -35,6 +35,7 @@ export interface EventConfig {
   // Looking Glass Blocks playlist target
   blocksPlaylistId?: string;
   blocksPlaylistTitle?: string;
+  autoUploadToBlocks?: boolean; // Default true; when false, captures stay local until manually uploaded
 
   // Camera & framing calibration
   cameraDeviceId?: string;
@@ -69,8 +70,8 @@ export interface EventConfig {
   logoLoopEveryN: number; // Insert logo bumper every N captures (default 4)
 }
 
-export type CaptureLifecycleStatus = 'active' | 'discarded';
-export type BlocksSyncStatus = 'pending' | 'syncing' | 'synced' | 'error';
+export type CaptureLifecycleStatus = 'active' | 'pending' | 'discarded';
+export type BlocksSyncStatus = 'pending' | 'syncing' | 'uploading' | 'synced' | 'error';
 
 export interface EventCaptureRecord {
   id: string;
@@ -82,6 +83,7 @@ export interface EventCaptureRecord {
   // Files written silently into EventConfig.dirHandle
   rawVideoFileName: string; // e.g., "nondenom26_001_raw.mp4"
   quiltFileName: string; // e.g., "nondenom26_001_quilt.png"
+  durationSec?: number;
   viewCount: number;
   aspectRatio: number;
 
@@ -89,7 +91,13 @@ export interface EventCaptureRecord {
   trimStartSec: number;
   trimEndSec: number;
   convergenceOffset: number;
+  cropRegion?: Crop;
   reverseViewOrder: boolean;
+
+  // Guest metadata & local follow-up notes
+  blocksTitleAppend?: string; // Appended to public Blocks title (e.g., "Jeff and Sarah")
+  blocksDescription?: string; // Public Blocks description (falls back to "Captured at {event.name}")
+  privateNotes?: string; // Local-only notes (e.g., email/contact), never sent to Blocks
 
   status: CaptureLifecycleStatus;
   blocksSyncStatus: BlocksSyncStatus;
@@ -124,6 +132,22 @@ export function buildCaptureFileNames(
   };
 }
 
+export function buildBlocksMetadata(
+  eventName: string,
+  sequenceNumber: number,
+  capture?: Pick<EventCaptureRecord, 'blocksTitleAppend' | 'blocksDescription'>
+): { title: string; description: string } {
+  const seqLabel = formatSequenceNumber(sequenceNumber);
+  const baseTitle = `${eventName} #${seqLabel}`;
+  const append = capture?.blocksTitleAppend?.trim();
+  const desc = capture?.blocksDescription?.trim();
+
+  return {
+    title: append ? `${baseTitle} — ${append}` : baseTitle,
+    description: desc || `Captured at ${eventName}`,
+  };
+}
+
 export function createDefaultEventConfig(
   overrides: Partial<EventConfig> & { name: string }
 ): EventConfig {
@@ -138,11 +162,12 @@ export function createDefaultEventConfig(
     slug: overrides.slug || slugifyEventName(overrides.name),
     createdAt: now,
     updatedAt: now,
+    autoUploadToBlocks: true,
     aspectRatio: 16 / 9,
     targetFrameCount: COLS * 6, // 48 views (8 cols x 6 rows)
     reverseViewOrder: false,
     autoTrim: true,
-    passDurationSec: 3.0,
+    passDurationSec: 31,
     trimStartSec: 0.3,
     trimEndSec: 0.3,
     lockConvergence: true,
@@ -346,4 +371,38 @@ export async function readFileFromEventDir(
 ): Promise<File> {
   const fileHandle = await dirHandle.getFileHandle(fileName, { create: false });
   return fileHandle.getFile();
+}
+
+// Silently mirrors capture metadata + privateNotes into {slug}_guestbook.json on disk
+export async function syncGuestbookJsonToEventDir(event: EventConfig): Promise<void> {
+  if (!event.dirHandle) return;
+  try {
+    const granted = await verifyDirectoryPermission(event.dirHandle, false);
+    if (!granted) return;
+
+    const captures = await listCapturesForEvent(event.id);
+    const payload = {
+      eventId: event.id,
+      eventName: event.name,
+      eventSlug: event.slug,
+      exportedAt: new Date().toISOString(),
+      captures: captures.map((c) => ({
+        sequenceNumber: c.sequenceNumber,
+        createdAt: new Date(c.createdAt).toISOString(),
+        quiltFileName: c.quiltFileName,
+        rawVideoFileName: c.rawVideoFileName,
+        status: c.status,
+        blocksSyncStatus: c.blocksSyncStatus,
+        blocksHologramId: c.blocksHologramId || null,
+        blocksTitleAppend: c.blocksTitleAppend || '',
+        blocksDescription: c.blocksDescription || '',
+        privateNotes: c.privateNotes || '',
+      })),
+    };
+
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    await writeBlobToEventDir(event.dirHandle, `${event.slug}_guestbook.json`, blob);
+  } catch {
+    // Non-blocking local backup
+  }
 }
