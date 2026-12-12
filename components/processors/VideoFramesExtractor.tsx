@@ -1,6 +1,6 @@
 import styled from '@emotion/styled';
 import { Slider } from '@mui/material';
-import React, { FC, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
 
 import { IconButton } from '@/components/common/IconButton';
 import { useProgress } from '@/components/editor/useProgress';
@@ -82,8 +82,19 @@ export interface VideoFramesExtractorProps {
   onDone?: () => void;
   initialFile?: File | null;
   hideFileInput?: boolean;
+  reverseOrder?: boolean;
   extractorRef?: React.Ref<VideoFramesExtractorHandle>;
 }
+
+const buildTrimSignature = (
+  range: [number, number, number],
+  centerMode: boolean,
+  blinks: number[],
+  reversed: boolean
+) =>
+  `${range[0].toFixed(4)}|${range[1].toFixed(4)}|${range[2].toFixed(4)}|${centerMode}|${blinks
+    .map((b) => b.toFixed(3))
+    .join(',')}|${reversed}`;
 
 const resolveVideoDuration = (video: HTMLVideoElement): Promise<number> => {
   if (Number.isFinite(video.duration) && video.duration > 0) {
@@ -136,6 +147,7 @@ export const VideoFramesExtractor: ((
   onDone,
   initialFile,
   hideFileInput = false,
+  reverseOrder = false,
   extractorRef,
 }) => {
   const { updateProgress } = useProgress();
@@ -175,15 +187,6 @@ export const VideoFramesExtractor: ((
   const lastExtractedSigRef = useRef<string>('');
   const advanceAfterExtractRef = useRef<boolean>(true);
   const pendingExtractResolversRef = useRef<Array<(frames: HTMLCanvasElement[] | null) => void>>([]);
-
-  const buildTrimSignature = (
-    range: [number, number, number],
-    centerMode: boolean,
-    blinks: number[]
-  ) =>
-    `${range[0].toFixed(4)}|${range[1].toFixed(4)}|${range[2].toFixed(4)}|${centerMode}|${blinks
-      .map((b) => b.toFixed(3))
-      .join(',')}`;
 
   const createFrame = () => {
     return drawSourceToCanvas(videoRef.current!, frameWidth.current, frameHeight.current);
@@ -472,7 +475,12 @@ export const VideoFramesExtractor: ((
           return;
         }
 
-        const currentSig = buildTrimSignature(timeRangeRef.current, showCenterControl, blinkTimes);
+        const currentSig = buildTrimSignature(
+          timeRangeRef.current,
+          showCenterControl,
+          blinkTimes,
+          reverseOrder
+        );
         if (
           lastExtractedSigRef.current === currentSig &&
           sequenceFrames &&
@@ -489,7 +497,12 @@ export const VideoFramesExtractor: ((
   }));
 
   const handleConfirmClick = () => {
-    const currentSig = buildTrimSignature(timeRangeRef.current, showCenterControl, blinkTimes);
+    const currentSig = buildTrimSignature(
+      timeRangeRef.current,
+      showCenterControl,
+      blinkTimes,
+      reverseOrder
+    );
 
     if (
       lastExtractedSigRef.current === currentSig &&
@@ -586,31 +599,34 @@ export const VideoFramesExtractor: ((
     }
 
     setSourceInfo({ title: activeFile.name, sourceType: 'file' });
-  }, [files, initialFile, activated, setSourceInfo]);
+  }, [files, initialFile, setSourceInfo]);
 
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
 
   useEffect(() => {
     if (videoFrames.length > 0 && videoFrames.length >= expectedNumberOfFrames.current) {
+      const orderedFrames = reverseOrder ? [...videoFrames].reverse() : videoFrames;
       lastExtractedSigRef.current = buildTrimSignature(
         timeRangeRef.current,
         showCenterControl,
-        blinkTimes
+        blinkTimes,
+        reverseOrder
       );
-      setSourceFrames(videoFrames);
-      setFrames(videoFrames);
+      setSourceFrames(orderedFrames);
+      setFrames(orderedFrames);
       setVideoFrames(NoFrames);
 
       const resolvers = pendingExtractResolversRef.current.splice(0);
-      resolvers.forEach((fn) => fn(videoFrames));
+      resolvers.forEach((fn) => fn(orderedFrames));
 
       if (advanceAfterExtractRef.current) {
         advanceAfterExtractRef.current = false;
         onDoneRef.current?.();
       }
     }
-  }, [videoFrames, showCenterControl, blinkTimes, setSourceFrames, setFrames]);
+  }, [videoFrames, showCenterControl, blinkTimes, reverseOrder, setSourceFrames, setFrames]);
+
   const currentFrameNum = Math.floor(currentTime * ASSUMED_FPS);
   const totalVideoFrames = Math.floor(duration * ASSUMED_FPS);
   const selectedDuration = (timeRange[2] - timeRange[0]).toFixed(2);
@@ -622,7 +638,7 @@ export const VideoFramesExtractor: ((
   const isSpeedImbalanced = Math.abs(parseFloat(leftSec) - parseFloat(rightSec)) > 0.3;
 
   const sliderValues = showCenterControl ? timeRange : [timeRange[0], timeRange[2]];
-  const currentSig = buildTrimSignature(timeRange, showCenterControl, blinkTimes);
+  const currentSig = buildTrimSignature(timeRange, showCenterControl, blinkTimes, reverseOrder);
   const hasUnextractedChanges =
     lastExtractedSigRef.current !== currentSig || !sequenceFrames || sequenceFrames.length === 0;
 
@@ -793,7 +809,7 @@ export const VideoFramesExtractor: ((
             <div className="flex items-center gap-2">
               {hasUnextractedChanges ? (
                 <span className="text-[11px] text-warning font-medium">
-                  New trim range ready to extract
+                  Changes ready to extract
                 </span>
               ) : (
                 <span className="text-[11px] text-success font-medium">

@@ -135,7 +135,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
   useEffect(() => {
     setIsPreviewOnDisplay(false);
-  }, [focus, cropRegion]);
+  }, [focus, cropRegion, reverseOrder]);
 
   // Load the saved raw video file so Step 1 opens the live VideoFramesExtractor trim preview
   const openCaptureForEdit = useCallback(
@@ -360,36 +360,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
   };
 
-  const handleToggleReverseOrder = async (nextReverse: boolean) => {
-    setReverseOrder(nextReverse);
-    if (!isPreviewOnDisplay || !selectedCapture) return;
-
-    setPreviewing(true);
-    try {
-      const workingFrames = await getWorkingFrames();
-      if (!workingFrames || workingFrames.length === 0) return;
-
-      const quiltCanvas = buildQuiltCanvas(workingFrames, {
-        focus,
-        cropRegion,
-        reverseOrder: nextReverse,
-        targetAspectRatio: event.aspectRatio,
-      });
-
-      await holoplayClient.showQuiltImage(quiltCanvas, workingFrames.length, { silent: true });
-      toast.info(
-        nextReverse
-          ? '16" preview updated (Reversed view order)'
-          : '16" preview updated (Normal view order)'
-      );
-    } catch (err) {
-      console.error('Failed to update reversed preview:', err);
-      toast.error('Failed to update 16" preview.');
-    } finally {
-      setPreviewing(false);
-    }
-  };
-
   // Button 1: Toggle Preview on 16" display WITHOUT saving to disk or leaving the editor
   const handlePreviewOnDisplay = async () => {
     if (!selectedCapture) return;
@@ -409,10 +379,11 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         return;
       }
 
+      // reverseOrder is already applied to workingFrames during extraction in VideoFramesExtractor
       const quiltCanvas = buildQuiltCanvas(workingFrames, {
         focus,
         cropRegion,
-        reverseOrder,
+        reverseOrder: false,
         targetAspectRatio: event.aspectRatio,
       });
 
@@ -444,10 +415,11 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         event.aspectRatio
       );
 
+      // reverseOrder is already applied to workingFrames during extraction in VideoFramesExtractor
       const quiltCanvas = buildQuiltCanvas(workingFrames, {
         focus,
         cropRegion,
-        reverseOrder,
+        reverseOrder: false,
         targetAspectRatio: event.aspectRatio,
       });
 
@@ -788,7 +760,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
             </div>
           </div>
 
-          {/* Step Switcher + Reverse View Order */}
+          {/* Step Switcher + Reverse View Order (Trim step only, applied on Extract) */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-base-300 pb-2">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -816,16 +788,20 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
               </button>
             </div>
 
-            <label className="cursor-pointer flex items-center gap-2 text-xs font-medium">
-              <input
-                type="checkbox"
-                className="checkbox checkbox-xs checkbox-primary"
-                checked={reverseOrder}
-                disabled={previewing || saving}
-                onChange={(e) => handleToggleReverseOrder(e.target.checked)}
-              />
-              <span>Reverse View Order</span>
-            </label>
+            {editorStep === 'trim' && (
+              <label
+                className="cursor-pointer flex items-center gap-2 text-xs font-medium"
+                title="Applied when extracting frames in Step 1"
+              >
+                <input
+                  type="checkbox"
+                  className="checkbox checkbox-xs checkbox-primary"
+                  checked={reverseOrder}
+                  onChange={(e) => setReverseOrder(e.target.checked)}
+                />
+                <span>Reverse View Order (on Extract)</span>
+              </label>
+            )}
           </div>
 
           {loadingVideo ? (
@@ -839,6 +815,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                 activated={editorStep === 'trim'}
                 initialFile={rawVideoFile}
                 hideFileInput
+                reverseOrder={reverseOrder}
                 onDone={handleTrimDone}
               />
               <LightFieldFocusEditor
