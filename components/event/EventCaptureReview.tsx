@@ -231,7 +231,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     try {
       const quiltFile = await readFileFromEventDir(event.dirHandle, capture.quiltFileName);
       const quiltCanvas = await drawBlobToCanvas(quiltFile);
-      const jpegBlob = await canvasToBlob(quiltCanvas, 'image/jpeg', 0.92);
+      const jpegBlob = await canvasToBlob(quiltCanvas, .92);
       const jpegFile = new File(
         [jpegBlob],
         capture.quiltFileName.replace(/\.png$/i, '.jpg'),
@@ -448,7 +448,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
           updated.blocksError = 'Not logged in to Blocks when finalized';
         } else {
           try {
-            const jpegBlob = await canvasToBlob(quiltCanvas, 'image/jpeg', 0.92);
+            const jpegBlob = await canvasToBlob(quiltCanvas, .92);
             const jpegFile = new File(
               [jpegBlob],
               selectedCapture.quiltFileName.replace(/\.png$/i, '.jpg'),
@@ -800,7 +800,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
           ) : (
             <>
               <VideoFramesExtractor
-                ref={extractorRef}
+                extractorRef={extractorRef}
                 activated={editorStep === 'trim'}
                 initialFile={rawVideoFile}
                 hideFileInput

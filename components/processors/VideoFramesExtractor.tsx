@@ -78,8 +78,8 @@ export interface VideoFramesExtractorHandle {
 }
 
 export interface VideoFramesExtractorProps {
-  activated: boolean;
-  onDone: () => void;
+  activated?: boolean;
+  onDone?: () => void;
   initialFile?: File | null;
   hideFileInput?: boolean;
   extractorRef?: React.Ref<VideoFramesExtractorHandle>;
@@ -496,7 +496,7 @@ export const VideoFramesExtractor: ((
       sequenceFrames &&
       sequenceFrames.length > 0
     ) {
-      onDone();
+      onDone?.();
       return;
     }
 
@@ -607,7 +607,7 @@ export const VideoFramesExtractor: ((
 
       if (advanceAfterExtractRef.current) {
         advanceAfterExtractRef.current = false;
-        onDoneRef.current();
+        onDoneRef.current?.();
       }
     }
   }, [videoFrames, showCenterControl, blinkTimes, setSourceFrames, setFrames]);

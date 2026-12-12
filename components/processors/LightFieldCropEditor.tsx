@@ -6,7 +6,17 @@ import { useSequence } from '@/components/editor/useSequence';
 import { scrollToBottom } from '@/utils/dom';
 import { SequenceProcessorInfo } from './types';
 
-export const LightFieldCropEditor: SequenceProcessorInfo = ({ activated, onDone }) => {
+export type LightFieldCropEditorProps = Parameters<SequenceProcessorInfo>[0] & {
+  hideConfirmButton?: boolean;
+};
+
+export const LightFieldCropEditor: ((
+  props: LightFieldCropEditorProps
+) => JSX.Element | null) & { title: string } = ({
+  activated,
+  onDone,
+  hideConfirmButton = false,
+}) => {
   const { focus, frames, cropRegion, setCropRegion } = useSequence();
 
   // Dynamically calculate native video ratio
@@ -136,14 +146,16 @@ export const LightFieldCropEditor: SequenceProcessorInfo = ({ activated, onDone 
         </Cropper>
       </div>
 
-      <div className="w-full flex justify-end mt-2">
-        <IconButton
-          tooltip="Confirm"
-          iconType="tick"
-          buttonClassName="btn-success"
-          onClick={onConfirm}
-        />
-      </div>
+      {!hideConfirmButton && (
+        <div className="w-full flex justify-end mt-2">
+          <IconButton
+            tooltip="Confirm"
+            iconType="tick"
+            buttonClassName="btn-success"
+            onClick={onConfirm}
+          />
+        </div>
+      )}
     </div>
   );
 };

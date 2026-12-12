@@ -24,7 +24,7 @@ export const LightFieldFocusEditor: SequenceProcessorInfo = ({ activated, onDone
     } else if (!activated && wasActivatedRef.current && !confirmedRef.current) {
       setFocus(latestFocusRef.current);
     }
-    wasActivatedRef.current = activated;
+wasActivatedRef.current = Boolean(activated);
   }, [activated, focus, setFocus]);
 
   const onFocusChange = (e: React.ChangeEvent<HTMLInputElement>) => {

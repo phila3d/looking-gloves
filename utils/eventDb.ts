@@ -63,6 +63,7 @@ export interface EventConfig {
   // Standby & 3D Logo Branding
   standbyMode: StandbyMode; // 'logo' (3D logo Quilt) | 'black' (#000000 blackout)
   logoDataUrl?: string; // Data URL of uploaded 2D logo PNG
+  logoImageDataUrl?: string;
   logoFileName?: string;
   logoDarkBackground: boolean; // Default true (#000000 background)
   logoGlassesPopPx: number; // Default 22px forward Z-pop on red/blue glasses
@@ -180,6 +181,7 @@ export function createDefaultEventConfig(
     logoGlassesPopPx: 22,
     includeLogoInLoop: false,
     logoLoopEveryN: 4,
+    logoImageDataUrl: undefined,
     ...overrides,
   };
 }

@@ -441,7 +441,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
           blocksError: undefined,
         });
 
-        const jpegBlob = await canvasToBlob(quiltCanvas, 'image/jpeg', 0.92);
+        const jpegBlob = await canvasToBlob(quiltCanvas, 0.92);
         const jpegFile = new File(
           [jpegBlob],
           captureRecord.quiltFileName.replace(/\.png$/i, '.jpg'),
@@ -756,7 +756,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       );
       const wiggleUrls: string[] = [];
       for (const idx of sampleIndices) {
-        const b = await canvasToBlob(extractedFrames[idx], 'image/jpeg', 0.85);
+        const b = await canvasToBlob(extractedFrames[idx], 0.85);
         wiggleUrls.push(URL.createObjectURL(b));
       }
 
