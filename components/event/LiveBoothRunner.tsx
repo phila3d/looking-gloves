@@ -115,6 +115,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   const [captureElapsedSec, setCaptureElapsedSec] = useState<number>(0);
 
   const [loopQueue, setLoopQueue] = useState<LoopEntry[]>([]);
+  const [queueHydrated, setQueueHydrated] = useState<boolean>(false); 
   const [activeLoopIndex, setActiveLoopIndex] = useState<number>(0);
   const [captures, setCaptures] = useState<EventCaptureRecord[]>([]);
   const [latestCapture, setLatestCapture] = useState<EventCaptureRecord | null>(null);
@@ -181,10 +182,32 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     ? Math.max(3, event.passDurationSec || 15)
     : MANUAL_CEILING_SEC;
 
-  useEffect(() => {
-    if (initialSpotlightCapture) {
-      onSpotlightConsumed?.();
-    }
+useEffect(() => {
+    if (!initialSpotlightCapture) return;
+    onSpotlightConsumed?.();
+
+    let cancelled = false;
+    (async () => {
+      if (!event.dirHandle) return;
+      try {
+        const file = await readFileFromEventDir(
+          event.dirHandle,
+          initialSpotlightCapture.quiltFileName
+        );
+        const canvas = await drawBlobToCanvas(file);
+        if (cancelled) return;
+        spotlightQuiltCanvasRef.current = canvas;
+        await holoplayClient.showQuiltImage(canvas, initialSpotlightCapture.viewCount, {
+          silent: true,
+        });
+      } catch (err) {
+        console.error('Failed to push finalized capture to 16" spotlight:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -326,7 +349,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         }
       }
     }
-
+setQueueHydrated(true);
     setLoopQueue(entries);
     setStatusNote((prev) =>
       prev.startsWith('Spotlight #')
@@ -413,7 +436,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       showPausedScreenOnDisplay();
       return;
     }
-
+if (!queueHydrated) return;
     if (loopQueue.length === 0) {
       showPausedScreenOnDisplay();
       return;
@@ -436,6 +459,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   }, [
     stage,
     isLoopPaused,
+    queueHydrated,
     loopQueue,
     activeLoopIndex,
     event.idleLoopIntervalSec,
@@ -787,7 +811,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 
       // Manual Capture Mode: jump straight to Review / Re-edit with filmstrip minimized
       if (!isAutoCaptureMode) {
-        setStage('idle');
+
         onEditCapture(record);
         return;
       }
