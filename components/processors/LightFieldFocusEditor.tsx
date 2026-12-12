@@ -6,7 +6,7 @@ import { useSequence } from '@/components/editor/useSequence';
 import { SequenceProcessorInfo } from './types';
 
 export const LightFieldFocusEditor: SequenceProcessorInfo = ({ activated, onDone }) => {
-  const { focus, setFocus, frames } = useSequence();
+  const { focus, setFocus, frames, enforceOrder } = useSequence();
   const [adjustedFocus, setAdjustedFocus] = useState<number>(focus ?? 0);
 
   const latestFocusRef = useRef<number>(adjustedFocus);
@@ -24,19 +24,22 @@ export const LightFieldFocusEditor: SequenceProcessorInfo = ({ activated, onDone
     } else if (!activated && wasActivatedRef.current && !confirmedRef.current) {
       setFocus(latestFocusRef.current);
     }
-wasActivatedRef.current = Boolean(activated);
+    wasActivatedRef.current = Boolean(activated);
   }, [activated, focus, setFocus]);
 
   const onFocusChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextVal = parseFloat(e.target.value);
     setAdjustedFocus(nextVal);
     latestFocusRef.current = nextVal;
+    if (enforceOrder) {
+      setFocus(nextVal);
+    }
   };
 
   const onConfirm = () => {
     confirmedRef.current = true;
     setFocus(adjustedFocus);
-    onDone();
+    onDone?.();
   };
 
   if (!activated) return null;

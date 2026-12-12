@@ -69,11 +69,6 @@ const StyledSlider = styled(Slider)<{ showcenter: string }>`
 `;
 
 export interface VideoFramesExtractorHandle {
-  /**
-   * Ensures frames matching the current trim settings are extracted into useSequence.
-   * If already extracted for the current settings, resolves immediately with those frames.
-   * If unextracted changes exist, extracts now WITHOUT calling onDone (stays on current step).
-   */
   ensureExtracted: () => Promise<HTMLCanvasElement[] | null>;
 }
 
@@ -163,6 +158,7 @@ export const VideoFramesExtractor: ((
   const [videoFrames, setVideoFrames] = useState<HTMLCanvasElement[]>(NoFrames);
 
   const [processing, setProcessing] = useState(false);
+  const processingRef = useRef<boolean>(false);
   const [isLoaded, setIsLoaded] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
@@ -187,6 +183,7 @@ export const VideoFramesExtractor: ((
   const lastExtractedSigRef = useRef<string>('');
   const advanceAfterExtractRef = useRef<boolean>(true);
   const pendingExtractResolversRef = useRef<Array<(frames: HTMLCanvasElement[] | null) => void>>([]);
+  const captureStepRef = useRef<() => void>(() => {});
 
   const createFrame = () => {
     return drawSourceToCanvas(videoRef.current!, frameWidth.current, frameHeight.current);
@@ -206,6 +203,7 @@ export const VideoFramesExtractor: ((
 
   useEffect(() => {
     if (!initialFile && activated && (!sourceFrames || sourceFrames.length === 0)) {
+      processingRef.current = false;
       setIsLoaded(false);
       setProcessing(false);
       setIsPlaying(false);
@@ -251,7 +249,7 @@ export const VideoFramesExtractor: ((
   };
 
   const handleTimeUpdate = () => {
-    if (processing || !isLoaded || !videoRef.current) return;
+    if (processingRef.current || !isLoaded || !videoRef.current) return;
 
     const [start, , end] = timeRangeRef.current;
     const cur = videoRef.current.currentTime;
@@ -443,9 +441,59 @@ export const VideoFramesExtractor: ((
     return rawTime;
   };
 
+  const captureCurrentFrameAndAdvance = () => {
+    if (!processingRef.current || !videoRef.current) return;
+
+    window.setTimeout(() => {
+      if (!processingRef.current || !videoRef.current) return;
+
+      const frame = createFrame();
+      setVideoFrames((prev) => [...prev, frame]);
+
+      const [startTime, centerTime, endTime] = timeRangeRef.current;
+      const totalFrames = expectedNumberOfFrames.current;
+      const halfFrames = totalFrames / 2;
+
+      if (frameIndexRef.current < totalFrames - 1) {
+        frameIndexRef.current += 1;
+        const idx = frameIndexRef.current;
+
+        updateProgress(idx / totalFrames, 'Extracting video frames ...');
+
+        let rawTime = 0;
+        if (!showCenterControl) {
+          const step = totalFrames > 1 ? (endTime - startTime) / (totalFrames - 1) : 0;
+          rawTime = startTime + idx * step;
+        } else {
+          if (idx <= halfFrames) {
+            const leftStep = halfFrames > 0 ? (centerTime - startTime) / halfFrames : 0;
+            rawTime = startTime + idx * leftStep;
+          } else {
+            const rightStep = halfFrames > 0 ? (endTime - centerTime) / halfFrames : 0;
+            rawTime = centerTime + (idx - halfFrames) * rightStep;
+          }
+        }
+
+        const shiftedTime = Math.max(0, Math.min(duration, applyBlinkMicroShift(rawTime)));
+        if (Math.abs(videoRef.current.currentTime - shiftedTime) < 0.002) {
+          captureStepRef.current();
+        } else {
+          videoRef.current.currentTime = shiftedTime;
+        }
+      } else {
+        processingRef.current = false;
+        updateProgress(1);
+        setProcessing(false);
+      }
+    }, 20);
+  };
+
+  captureStepRef.current = captureCurrentFrameAndAdvance;
+
   const startExtraction = (rangeToUse = timeRangeRef.current, shouldAdvance = true) => {
     if (!videoRef.current || !isLoaded) return;
     advanceAfterExtractRef.current = shouldAdvance;
+    processingRef.current = true;
     setProcessing(true);
     setIsPlaying(false);
     videoRef.current.pause();
@@ -463,8 +511,12 @@ export const VideoFramesExtractor: ((
     frameIndexRef.current = 0;
     updateProgress(0, 'Extracting video frames ...');
 
-    const initialSeek = applyBlinkMicroShift(startTime);
-    videoRef.current.currentTime = initialSeek;
+    const initialSeek = Math.max(0, Math.min(duration, applyBlinkMicroShift(startTime)));
+    if (Math.abs(videoRef.current.currentTime - initialSeek) < 0.002) {
+      captureStepRef.current();
+    } else {
+      videoRef.current.currentTime = initialSeek;
+    }
   };
 
   useImperativeHandle(extractorRef, () => ({
@@ -537,43 +589,8 @@ export const VideoFramesExtractor: ((
   };
 
   const onVideoSeeked = () => {
-    if (!processing) return;
-
-    setTimeout(() => {
-      const frame = createFrame();
-      setVideoFrames((prev) => [...prev, frame]);
-
-      const [startTime, centerTime, endTime] = timeRangeRef.current;
-      const totalFrames = expectedNumberOfFrames.current;
-      const halfFrames = totalFrames / 2;
-
-      if (frameIndexRef.current < totalFrames - 1) {
-        frameIndexRef.current += 1;
-        const idx = frameIndexRef.current;
-
-        updateProgress(idx / totalFrames, 'Extracting video frames ...');
-
-        let rawTime = 0;
-        if (!showCenterControl) {
-          const step = (endTime - startTime) / totalFrames;
-          rawTime = startTime + idx * step;
-        } else {
-          if (idx <= halfFrames) {
-            const leftStep = (centerTime - startTime) / halfFrames;
-            rawTime = startTime + idx * leftStep;
-          } else {
-            const rightStep = (endTime - centerTime) / halfFrames;
-            rawTime = centerTime + (idx - halfFrames) * rightStep;
-          }
-        }
-
-        const shiftedTime = applyBlinkMicroShift(rawTime);
-        videoRef.current!.currentTime = shiftedTime;
-      } else {
-        updateProgress(1);
-        setProcessing(false);
-      }
-    }, 20);
+    if (!processingRef.current) return;
+    captureStepRef.current();
   };
 
   useEffect(() => {
@@ -585,7 +602,9 @@ export const VideoFramesExtractor: ((
       videoRef.current.src = '';
     }
 
+    processingRef.current = false;
     setIsLoaded(false);
+    setProcessing(false);
     setIsPlaying(false);
     setIsExpanded(false);
     setShowImbalanceWarning(false);

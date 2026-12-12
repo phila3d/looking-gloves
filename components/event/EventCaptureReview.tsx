@@ -322,8 +322,11 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     setEditorStep('focus');
   };
 
-  // Helper to resolve the active frame list (extracting current Trim range if not yet extracted)
+// Helper to resolve the active frame list (only re-extract when on Trim step or no frames yet)
   const getWorkingFrames = async (): Promise<HTMLCanvasElement[] | null> => {
+    if (editorStep !== 'trim' && frames && frames.length > 0) {
+      return frames;
+    }
     if (extractorRef.current) {
       const extracted = await extractorRef.current.ensureExtracted();
       if (extracted && extracted.length > 0) {

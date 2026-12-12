@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { Crop } from 'react-image-crop';
 import { atom, useRecoilState } from 'recoil';
 
@@ -38,29 +38,51 @@ export const useSequence = () => {
   const [sourceFrames, setSourceFrames] = useRecoilState(sourceFramesAtom);
   const [frames, setFrames] = useRecoilState(framesAtom);
   const [focus, setFocus] = useRecoilState(focusAtom);
-  const [enforceOrder, setEnforceOrder] = useRecoilState(enforceOrderAtom);
+  const [enforceOrder, setEnforceOrderState] = useRecoilState(enforceOrderAtom);
   const [range, setRange] = useRecoilState(rangeAtom);
   const [cropRegion, setCropRegion] = useRecoilState(cropRegionAtom);
 
-const reset = useCallback(() => {
+  const enforceOrderRef = useRef<boolean>(enforceOrder);
+  enforceOrderRef.current = enforceOrder;
+
+  const setEnforceOrder = useCallback(
+    (value: boolean) => {
+      enforceOrderRef.current = value;
+      setEnforceOrderState(value);
+    },
+    [setEnforceOrderState]
+  );
+
+  const reset = useCallback(() => {
+    enforceOrderRef.current = false;
     setSourceFrames(undefined);
     setFrames(undefined);
     setFocus(0);
-    setEnforceOrder(false);
+    setEnforceOrderState(false);
     setRange(undefined);
     setCropRegion(undefined);
-  }, [setSourceFrames, setFrames, setFocus, setEnforceOrder, setRange, setCropRegion]);
+  }, [
+    setSourceFrames,
+    setFrames,
+    setFocus,
+    setEnforceOrderState,
+    setRange,
+    setCropRegion,
+  ]);
 
-  const setFocusValue = (value: number) => {
-    if (!enforceOrder) {
-      setFocus(Math.abs(value));
-      if (value < 0 && frames?.length) {
-        setFrames([...frames].reverse());
+  const setFocusValue = useCallback(
+    (value: number) => {
+      if (!enforceOrderRef.current) {
+        setFocus(Math.abs(value));
+        if (value < 0) {
+          setFrames((prev) => (prev?.length ? [...prev].reverse() : prev));
+        }
+      } else {
+        setFocus(value);
       }
-    } else {
-      setFocus(value);
-    }
-  };
+    },
+    [setFocus, setFrames]
+  );
 
   // reset when allFrames changes
   useEffect(() => {
@@ -87,6 +109,7 @@ const reset = useCallback(() => {
     cropRegion,
     setCropRegion,
 
+    enforceOrder,
     setEnforceOrder,
     reset,
   };
