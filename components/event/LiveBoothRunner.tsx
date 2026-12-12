@@ -34,6 +34,8 @@ import {
 
 export interface LiveBoothRunnerProps {
   event: EventConfig;
+  initialSpotlightCapture?: EventCaptureRecord;
+  onSpotlightConsumed?: () => void;
   onExit: () => void;
   onEditCapture: (capture: EventCaptureRecord) => void;
 }
@@ -75,6 +77,8 @@ function playBeep(freq = 880, durationMs = 140) {
 
 export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   event: initialEvent,
+  initialSpotlightCapture,
+  onSpotlightConsumed,
   onExit,
   onEditCapture,
 }) => {
@@ -103,7 +107,9 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     }
   }, [initialEvent]);
 
-  const [stage, setStage] = useState<BoothStage>('idle');
+  const [stage, setStage] = useState<BoothStage>(
+    initialSpotlightCapture ? 'spotlight' : 'idle'
+  );
   const [isLoopPaused, setIsLoopPaused] = useState<boolean>(false);
   const [countdown, setCountdown] = useState<number>(3);
   const [captureElapsedSec, setCaptureElapsedSec] = useState<number>(0);
@@ -114,26 +120,50 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   const [latestCapture, setLatestCapture] = useState<EventCaptureRecord | null>(null);
 
   // Spotlight & Auto-Mode Wiggle Preview state
-  const [spotlightCapture, setSpotlightCapture] = useState<EventCaptureRecord | null>(null);
-  const [spotlightRemainingSec, setSpotlightRemainingSec] = useState<number>(0);
+  const [spotlightCapture, setSpotlightCapture] = useState<EventCaptureRecord | null>(
+    initialSpotlightCapture ?? null
+  );
+  const [spotlightRemainingSec, setSpotlightRemainingSec] = useState<number>(
+    initialSpotlightCapture ? Math.max(3, initialEvent.spotlightDurationSec || 15) : 0
+  );
   const [spotlightPaused, setSpotlightPaused] = useState<boolean>(false);
+  const [spotlightFromManual, setSpotlightFromManual] = useState<boolean>(
+    Boolean(initialSpotlightCapture)
+  );
   const [spotlightWiggleUrls, setSpotlightWiggleUrls] = useState<string[]>([]);
   const [wiggleFrameIdx, setWiggleFrameIdx] = useState<number>(0);
 
   // Spotlight guest metadata & local notes
-  const [spotlightTitleAppend, setSpotlightTitleAppend] = useState<string>('');
-  const [spotlightDescription, setSpotlightDescription] = useState<string>('');
-  const [spotlightPrivateNotes, setSpotlightPrivateNotes] = useState<string>('');
-  const spotlightTitleAppendRef = useRef<string>('');
-  const spotlightDescriptionRef = useRef<string>('');
-  const spotlightPrivateNotesRef = useRef<string>('');
+  const [spotlightTitleAppend, setSpotlightTitleAppend] = useState<string>(
+    initialSpotlightCapture?.blocksTitleAppend || ''
+  );
+  const [spotlightDescription, setSpotlightDescription] = useState<string>(
+    initialSpotlightCapture?.blocksDescription || ''
+  );
+  const [spotlightPrivateNotes, setSpotlightPrivateNotes] = useState<string>(
+    initialSpotlightCapture?.privateNotes || ''
+  );
+  const spotlightTitleAppendRef = useRef<string>(
+    initialSpotlightCapture?.blocksTitleAppend || ''
+  );
+  const spotlightDescriptionRef = useRef<string>(
+    initialSpotlightCapture?.blocksDescription || ''
+  );
+  const spotlightPrivateNotesRef = useRef<string>(
+    initialSpotlightCapture?.privateNotes || ''
+  );
+  const spotlightFromManualRef = useRef<boolean>(Boolean(initialSpotlightCapture));
 
   const [logoSplashCanvas, setLogoSplashCanvas] = useState<HTMLCanvasElement | null>(null);
   const [showSafeGuides, setShowSafeGuides] = useState<boolean>(true);
   const [cameraReady, setCameraReady] = useState<boolean>(false);
   const [cameraResolution, setCameraResolution] = useState<string>('');
   const [folderGranted, setFolderGranted] = useState<boolean>(false);
-  const [statusNote, setStatusNote] = useState<string>('Initializing booth...');
+  const [statusNote, setStatusNote] = useState<string>(
+    initialSpotlightCapture
+      ? `Spotlight #${String(initialSpotlightCapture.sequenceNumber).padStart(3, '0')}`
+      : 'Initializing booth...'
+  );
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -150,6 +180,13 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   const maxCaptureSec = isAutoCaptureMode
     ? Math.max(3, event.passDurationSec || 15)
     : MANUAL_CEILING_SEC;
+
+  useEffect(() => {
+    if (initialSpotlightCapture) {
+      onSpotlightConsumed?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const resetSpotlightNoteFields = useCallback(() => {
     setSpotlightTitleAppend('');
@@ -291,8 +328,10 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     }
 
     setLoopQueue(entries);
-    setStatusNote(
-      entries.length > 0
+    setStatusNote((prev) =>
+      prev.startsWith('Spotlight #')
+        ? prev
+        : entries.length > 0
         ? `Ready • ${entries.length} hologram${entries.length === 1 ? '' : 's'} in rotation`
         : 'Ready • Press Spacebar or Capture to begin'
     );
@@ -419,6 +458,8 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       return [];
     });
     spotlightQuiltCanvasRef.current = null;
+    spotlightFromManualRef.current = false;
+    setSpotlightFromManual(false);
     setWiggleFrameIdx(0);
     setSpotlightPaused(false);
     resetSpotlightNoteFields();
@@ -515,24 +556,25 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     [event]
   );
 
-  // Spotlight countdown (Auto Capture Mode)
+  // Spotlight countdown (Auto Capture Mode + Manual Finalized handoff)
   useEffect(() => {
     if (stage !== 'spotlight' || !spotlightCapture || spotlightPaused) return;
 
     if (spotlightRemainingSec <= 0) {
       const doneCapture = spotlightCapture;
+      const wasManual = spotlightFromManualRef.current;
       const quiltToUpload =
         spotlightQuiltCanvasRef.current ||
-        loopQueue.find((l) => l.id === doneCapture.id)?.canvas ||
-        processingSplashRef.current!;
+        loopQueue.find((l) => l.id === doneCapture.id)?.canvas;
 
       (async () => {
         const enriched = await commitSpotlightFields(doneCapture);
         clearSpotlightWiggle();
         setSpotlightCapture(null);
+        setStatusNote('Resuming idle rotation...');
         setStage('idle');
         await hydrateLoopQueue();
-        if (isAutoBlocksUpload) {
+        if (!wasManual && isAutoBlocksUpload && quiltToUpload) {
           queueBlocksUpload(enriched, quiltToUpload);
         }
       })();
@@ -762,6 +804,8 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 
       resetSpotlightNoteFields();
       spotlightQuiltCanvasRef.current = quiltCanvas;
+      spotlightFromManualRef.current = false;
+      setSpotlightFromManual(false);
       setSpotlightWiggleUrls(wiggleUrls);
       setWiggleFrameIdx(0);
       setSpotlightPaused(false);
@@ -820,18 +864,25 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   const handleSpotlightKeepNow = async () => {
     if (!spotlightCapture) return;
     const target = spotlightCapture;
+    const wasManual = spotlightFromManualRef.current;
     const quiltToUpload =
       spotlightQuiltCanvasRef.current || loopQueue.find((l) => l.id === target.id)?.canvas;
 
     const enriched = await commitSpotlightFields(target);
     clearSpotlightWiggle();
     setSpotlightCapture(null);
+    setStatusNote('Resuming idle rotation...');
     setStage('idle');
     await hydrateLoopQueue();
-    if (quiltToUpload && isAutoBlocksUpload) {
-      queueBlocksUpload(enriched, quiltToUpload);
-    } else if (!isAutoBlocksUpload) {
-      toast.info(`Saved #${String(target.sequenceNumber).padStart(3, '0')} locally (Blocks sync off)`);
+
+    if (!wasManual) {
+      if (quiltToUpload && isAutoBlocksUpload) {
+        queueBlocksUpload(enriched, quiltToUpload);
+      } else if (!isAutoBlocksUpload) {
+        toast.info(
+          `Saved #${String(target.sequenceNumber).padStart(3, '0')} locally (Blocks sync off)`
+        );
+      }
     }
   };
 
@@ -854,6 +905,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     await syncGuestbookJsonToEventDir(event);
     clearSpotlightWiggle();
     setSpotlightCapture(null);
+    setStatusNote('Capture discarded');
     setStage('idle');
     await hydrateLoopQueue();
     toast.info(`Discarded capture #${String(target.sequenceNumber).padStart(3, '0')}`);
@@ -1067,12 +1119,13 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         </div>
       )}
 
-      {/* Spotlight & Wiggle Preview Gate (Auto Capture Mode) */}
+      {/* Spotlight & Wiggle Preview Gate (Auto Mode & Manual Finalized Hold) */}
       {stage === 'spotlight' && spotlightCapture && (
         <div className="p-4 rounded-xl bg-primary/10 border-2 border-primary flex flex-col gap-3">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="flex items-center gap-4">
               {spotlightWiggleUrls.length > 0 && (
+                // eslint-disable-next-line @next/next/no-img-element
                 <img
                   src={spotlightWiggleUrls[wiggleFrameIdx]}
                   alt="Hologram wiggle preview"
@@ -1090,14 +1143,26 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
                   <span
                     className={cls(
                       'badge badge-xs font-semibold',
-                      isAutoBlocksUpload ? 'badge-info' : 'badge-ghost'
+                      spotlightFromManual
+                        ? spotlightCapture.blocksSyncStatus === 'synced'
+                          ? 'badge-success'
+                          : 'badge-ghost'
+                        : isAutoBlocksUpload
+                        ? 'badge-info'
+                        : 'badge-ghost'
                     )}
                   >
-                    {isAutoBlocksUpload ? 'Will publish to Blocks' : 'Local only'}
+                    {spotlightFromManual
+                      ? spotlightCapture.blocksSyncStatus === 'synced'
+                        ? 'Synced to Blocks'
+                        : 'Saved locally'
+                      : isAutoBlocksUpload
+                      ? 'Will publish to Blocks'
+                      : 'Local only'}
                   </span>
                 </div>
                 <p className="m-0 text-xs opacity-80 mt-1">
-                  Typing in any field below pauses the timer automatically.
+                  Showing on 16&quot; display. Click <strong>Pause</strong> to hold longer, or type below to pause automatically.
                 </p>
               </div>
             </div>
@@ -1115,7 +1180,11 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
                 className="btn btn-sm btn-success"
                 onClick={handleSpotlightKeepNow}
               >
-                {isAutoBlocksUpload ? '✓ Keep & Publish' : '✓ Keep Local'}
+                {spotlightFromManual
+                  ? '✓ Done (Resume Loop)'
+                  : isAutoBlocksUpload
+                  ? '✓ Keep & Publish'
+                  : '✓ Keep Local'}
               </button>
               <button
                 type="button"

@@ -14,6 +14,9 @@ const EventPage: NextPage = () => {
   const [viewMode, setViewMode] = useState<EventViewMode>('list');
   const [selectedEvent, setSelectedEvent] = useState<EventConfig | undefined>();
   const [reviewTargetCapture, setReviewTargetCapture] = useState<EventCaptureRecord | undefined>();
+  const [initialSpotlightCapture, setInitialSpotlightCapture] = useState<
+    EventCaptureRecord | undefined
+  >();
 
   const handleCreateNew = () => {
     setSelectedEvent(undefined);
@@ -33,12 +36,14 @@ const EventPage: NextPage = () => {
   const handleLaunchBooth = (event: EventConfig) => {
     setSelectedEvent(event);
     setReviewTargetCapture(undefined);
+    setInitialSpotlightCapture(undefined);
     setViewMode('booth');
   };
 
   const handleReviewCaptures = (event: EventConfig, capture?: EventCaptureRecord) => {
     setSelectedEvent(event);
     setReviewTargetCapture(capture);
+    setInitialSpotlightCapture(undefined);
     setViewMode('review');
   };
 
@@ -64,6 +69,8 @@ const EventPage: NextPage = () => {
       {viewMode === 'booth' && selectedEvent && (
         <LiveBoothRunner
           event={selectedEvent}
+          initialSpotlightCapture={initialSpotlightCapture}
+          onSpotlightConsumed={() => setInitialSpotlightCapture(undefined)}
           onExit={() => setViewMode('list')}
           onEditCapture={(cap) => handleReviewCaptures(selectedEvent, cap)}
         />
@@ -73,7 +80,14 @@ const EventPage: NextPage = () => {
         <EventCaptureReview
           event={selectedEvent}
           initialCapture={reviewTargetCapture}
-          onBack={() => setViewMode('booth')}
+          onBack={() => {
+            setInitialSpotlightCapture(undefined);
+            setViewMode('booth');
+          }}
+          onFinalized={(cap) => {
+            setInitialSpotlightCapture(cap);
+            setViewMode('booth');
+          }}
         />
       )}
     </PageContainer>

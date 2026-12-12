@@ -37,12 +37,14 @@ export interface EventCaptureReviewProps {
   event: EventConfig;
   initialCapture?: EventCaptureRecord;
   onBack: () => void;
+  onFinalized?: (capture: EventCaptureRecord) => void;
 }
 
 export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   event,
   initialCapture,
   onBack,
+  onFinalized,
 }) => {
   const { blocksClient, loggedIn } = useBlocksAPI();
   const {
@@ -231,7 +233,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     try {
       const quiltFile = await readFileFromEventDir(event.dirHandle, capture.quiltFileName);
       const quiltCanvas = await drawBlobToCanvas(quiltFile);
-      const jpegBlob = await canvasToBlob(quiltCanvas, .92);
+      const jpegBlob = await canvasToBlob(quiltCanvas, 0.92);
       const jpegFile = new File(
         [jpegBlob],
         capture.quiltFileName.replace(/\.png$/i, '.jpg'),
@@ -395,7 +397,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
   };
 
-  // Button 2: Finalize, write PNG to disk, push to 16" display, optionally upload to Blocks, and exit Review
+  // Button 2: Finalize, write PNG to disk, push to 16" display, optionally upload to Blocks, and hand off to Spotlight
   const handleFinalizeAndDisplay = async () => {
     if (!selectedCapture || !event.dirHandle) return;
     setSaving(true);
@@ -448,7 +450,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
           updated.blocksError = 'Not logged in to Blocks when finalized';
         } else {
           try {
-            const jpegBlob = await canvasToBlob(quiltCanvas, .92);
+            const jpegBlob = await canvasToBlob(quiltCanvas, 0.92);
             const jpegFile = new File(
               [jpegBlob],
               selectedCapture.quiltFileName.replace(/\.png$/i, '.jpg'),
@@ -491,16 +493,18 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         }
       }
 
-      await patchCapture(selectedCapture.id, updated);
+      const saved = await patchCapture(selectedCapture.id, updated);
       await syncGuestbookJsonToEventDir(event);
       toast.success(
-        sendToBlocks
-          ? `Finalized #${String(selectedCapture.sequenceNumber).padStart(3, '0')}, pushed to 16" display & sent to Blocks!`
-          : `Finalized #${String(selectedCapture.sequenceNumber).padStart(3, '0')} & pushed to 16" display (local only)!`
+        `Finalized #${String(selectedCapture.sequenceNumber).padStart(3, '0')} & pushed to 16" display!`
       );
 
-      // Exit Review screen
-      onBack();
+      // Hand off to LiveBoothRunner spotlight hold
+      if (onFinalized) {
+        onFinalized(saved || { ...selectedCapture, ...updated });
+      } else {
+        onBack();
+      }
     } catch (err) {
       console.error('Failed to finalize capture:', err);
       toast.error('Failed to finalize and save Quilt.');
