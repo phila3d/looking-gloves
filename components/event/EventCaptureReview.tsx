@@ -135,7 +135,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
   useEffect(() => {
     setIsPreviewOnDisplay(false);
-  }, [focus, cropRegion, reverseOrder]);
+  }, [focus, cropRegion]);
 
   // Load the saved raw video file so Step 1 opens the live VideoFramesExtractor trim preview
   const openCaptureForEdit = useCallback(
@@ -357,6 +357,36 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       );
     } finally {
       setSavingNotes(false);
+    }
+  };
+
+  const handleToggleReverseOrder = async (nextReverse: boolean) => {
+    setReverseOrder(nextReverse);
+    if (!isPreviewOnDisplay || !selectedCapture) return;
+
+    setPreviewing(true);
+    try {
+      const workingFrames = await getWorkingFrames();
+      if (!workingFrames || workingFrames.length === 0) return;
+
+      const quiltCanvas = buildQuiltCanvas(workingFrames, {
+        focus,
+        cropRegion,
+        reverseOrder: nextReverse,
+        targetAspectRatio: event.aspectRatio,
+      });
+
+      await holoplayClient.showQuiltImage(quiltCanvas, workingFrames.length, { silent: true });
+      toast.info(
+        nextReverse
+          ? '16" preview updated (Reversed view order)'
+          : '16" preview updated (Normal view order)'
+      );
+    } catch (err) {
+      console.error('Failed to update reversed preview:', err);
+      toast.error('Failed to update 16" preview.');
+    } finally {
+      setPreviewing(false);
     }
   };
 
@@ -791,7 +821,8 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                 type="checkbox"
                 className="checkbox checkbox-xs checkbox-primary"
                 checked={reverseOrder}
-                onChange={(e) => setReverseOrder(e.target.checked)}
+                disabled={previewing || saving}
+                onChange={(e) => handleToggleReverseOrder(e.target.checked)}
               />
               <span>Reverse View Order</span>
             </label>
