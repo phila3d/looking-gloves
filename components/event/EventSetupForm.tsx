@@ -4,6 +4,7 @@ import { toast } from 'react-toastify';
 import useBlocksAPI from '@/components/blocks/useBlocksAPI';
 import { COLS } from '@/utils/constant';
 import {
+  CameraResolutionPreset,
   createDefaultEventConfig,
   DirectoryHandleWithPermissions,
   EventConfig,
@@ -44,6 +45,12 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
   // Camera & framing
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [cameraDeviceId, setCameraDeviceId] = useState(initialEvent?.cameraDeviceId || '');
+  const [cameraResolution, setCameraResolution] = useState<CameraResolutionPreset>(
+    initialEvent?.cameraResolution || '4k'
+  );
+  const [videoBitrateMbps, setVideoBitrateMbps] = useState<number>(
+    initialEvent?.videoBitrateMbps || 18
+  );
   const [streamInfo, setStreamInfo] = useState('');
   const [showSafeGuide916, setShowSafeGuide916] = useState(true);
   const [aspectRatio, setAspectRatio] = useState<number>(initialEvent?.aspectRatio || 16 / 9);
@@ -144,10 +151,13 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
     };
   }, []);
 
-  // Live 4K30 camera preview stream
+  // Live camera preview stream (4K30 or 1080p30 based on preset)
   useEffect(() => {
     let stream: MediaStream | null = null;
     let cancelled = false;
+
+    const targetWidth = cameraResolution === '1080p' ? 1920 : 3840;
+    const targetHeight = cameraResolution === '1080p' ? 1080 : 2160;
 
     (async () => {
       if (!cameraDeviceId || !navigator.mediaDevices?.getUserMedia) return;
@@ -155,8 +165,8 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             deviceId: { exact: cameraDeviceId },
-            width: { ideal: 3840 },
-            height: { ideal: 2160 },
+            width: { ideal: targetWidth },
+            height: { ideal: targetHeight },
             frameRate: { ideal: 30 },
           },
           audio: false,
@@ -167,7 +177,8 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         }
         const track = stream.getVideoTracks()[0];
         const settings = track.getSettings();
-        setStreamInfo(`${settings.width || '?'}×${settings.height || '?'} @ ${settings.frameRate || '?'}fps`);
+        const fpsLabel = settings.frameRate ? Math.round(settings.frameRate) : '?';
+        setStreamInfo(`${settings.width || '?'}×${settings.height || '?'} @ ${fpsLabel}fps`);
         if (previewVideoRef.current) {
           previewVideoRef.current.srcObject = stream;
           await previewVideoRef.current.play().catch(() => {});
@@ -183,7 +194,7 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         stream.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [cameraDeviceId]);
+  }, [cameraDeviceId, cameraResolution]);
 
   const handlePickDirectory = async () => {
     try {
@@ -285,6 +296,8 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         dirName,
         blocksPlaylistId: blocksPlaylistId.trim() || undefined,
         cameraDeviceId: cameraDeviceId || undefined,
+        cameraResolution,
+        videoBitrateMbps,
         aspectRatio,
         reverseViewOrder,
         autoTrim,
@@ -433,6 +446,34 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
               <option value={16 / 9}>16:9 Landscape (16&quot; Display)</option>
               <option value={9 / 16}>9:16 Portrait (Looking Glass Go)</option>
               <option value={3 / 4}>3:4 Portrait (Looking Glass Portrait)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="form-control">
+            <label className="label font-semibold text-xs">Capture Resolution</label>
+            <select
+              className="select select-bordered select-sm w-full"
+              value={cameraResolution}
+              onChange={(e) => setCameraResolution(e.target.value as CameraResolutionPreset)}
+            >
+              <option value="4k">4K UHD (3840×2160 @ 30fps) — Default</option>
+              <option value="1080p">1080p HD (1920×1080 @ 30fps) — Sharper Fast Rail</option>
+            </select>
+          </div>
+
+          <div className="form-control">
+            <label className="label font-semibold text-xs">Recording Bitrate</label>
+            <select
+              className="select select-bordered select-sm w-full"
+              value={videoBitrateMbps}
+              onChange={(e) => setVideoBitrateMbps(parseInt(e.target.value, 10) || 18)}
+            >
+              <option value={18}>18 Mbps — Default</option>
+              <option value={25}>25 Mbps — High</option>
+              <option value={30}>30 Mbps — Max (Recommended for Fast Rail)</option>
+              <option value={40}>40 Mbps — Ultra</option>
             </select>
           </div>
         </div>

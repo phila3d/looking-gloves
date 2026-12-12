@@ -115,7 +115,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   const [captureElapsedSec, setCaptureElapsedSec] = useState<number>(0);
 
   const [loopQueue, setLoopQueue] = useState<LoopEntry[]>([]);
-  const [queueHydrated, setQueueHydrated] = useState<boolean>(false); 
+  const [queueHydrated, setQueueHydrated] = useState<boolean>(false);
   const [activeLoopIndex, setActiveLoopIndex] = useState<number>(0);
   const [captures, setCaptures] = useState<EventCaptureRecord[]>([]);
   const [latestCapture, setLatestCapture] = useState<EventCaptureRecord | null>(null);
@@ -182,7 +182,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     ? Math.max(3, event.passDurationSec || 15)
     : MANUAL_CEILING_SEC;
 
-useEffect(() => {
+  useEffect(() => {
     if (!initialSpotlightCapture) return;
     onSpotlightConsumed?.();
 
@@ -349,7 +349,7 @@ useEffect(() => {
         }
       }
     }
-setQueueHydrated(true);
+    setQueueHydrated(true);
     setLoopQueue(entries);
     setStatusNote((prev) =>
       prev.startsWith('Spotlight #')
@@ -364,10 +364,13 @@ setQueueHydrated(true);
     hydrateLoopQueue();
   }, [hydrateLoopQueue]);
 
-  // Camera initialization
+  // Camera initialization (respects event.cameraResolution: '4k' | '1080p')
   useEffect(() => {
     let stream: MediaStream | null = null;
     let cancelled = false;
+
+    const targetWidth = event.cameraResolution === '1080p' ? 1920 : 3840;
+    const targetHeight = event.cameraResolution === '1080p' ? 1080 : 2160;
 
     (async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -380,13 +383,13 @@ setQueueHydrated(true);
           video: event.cameraDeviceId
             ? {
                 deviceId: { exact: event.cameraDeviceId },
-                width: { ideal: 3840 },
-                height: { ideal: 2160 },
+                width: { ideal: targetWidth },
+                height: { ideal: targetHeight },
                 frameRate: { ideal: 30 },
               }
             : {
-                width: { ideal: 3840 },
-                height: { ideal: 2160 },
+                width: { ideal: targetWidth },
+                height: { ideal: targetHeight },
                 frameRate: { ideal: 30 },
               },
           audio: false,
@@ -426,7 +429,7 @@ setQueueHydrated(true);
       }
       streamRef.current = null;
     };
-  }, [event.cameraDeviceId]);
+  }, [event.cameraDeviceId, event.cameraResolution]);
 
   // Idle slideshow timer + paused standby sync when stage === 'idle'
   useEffect(() => {
@@ -436,7 +439,7 @@ setQueueHydrated(true);
       showPausedScreenOnDisplay();
       return;
     }
-if (!queueHydrated) return;
+    if (!queueHydrated) return;
     if (loopQueue.length === 0) {
       showPausedScreenOnDisplay();
       return;
@@ -702,10 +705,11 @@ if (!queueHydrated) return;
     const extension = supportedMime.includes('mp4') ? 'mp4' : 'webm';
 
     const chunks: BlobPart[] = [];
+    const bitrateBps = Math.max(5, event.videoBitrateMbps || 18) * 1_000_000;
     const recorder = supportedMime
       ? new MediaRecorder(streamRef.current, {
           mimeType: supportedMime,
-          videoBitsPerSecond: 18_000_000,
+          videoBitsPerSecond: bitrateBps,
         })
       : new MediaRecorder(streamRef.current);
 
@@ -811,7 +815,6 @@ if (!queueHydrated) return;
 
       // Manual Capture Mode: jump straight to Review / Re-edit with filmstrip minimized
       if (!isAutoCaptureMode) {
-
         onEditCapture(record);
         return;
       }
@@ -999,7 +1002,8 @@ if (!queueHydrated) return;
           </div>
           <p className="m-0 text-xs opacity-75 truncate">
             {isLoopPaused ? pausedBadgeLabel : statusNote} • Camera:{' '}
-            {cameraResolution || 'Connecting...'} • Captures: {captures.length}
+            {cameraResolution || 'Connecting...'} ({event.videoBitrateMbps || 18} Mbps) • Captures:{' '}
+            {captures.length}
           </p>
         </div>
 

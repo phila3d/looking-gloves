@@ -21,6 +21,8 @@ export interface PinnedIntroAsset {
 
 export type StandbyMode = 'logo' | 'black';
 
+export type CameraResolutionPreset = '4k' | '1080p';
+
 export interface EventConfig {
   id: string;
   name: string; // e.g., "26th Annual NonDenominational Party"
@@ -39,6 +41,8 @@ export interface EventConfig {
 
   // Camera & framing calibration
   cameraDeviceId?: string;
+  cameraResolution?: CameraResolutionPreset; // Defaults to '4k' (3840x2160)
+  videoBitrateMbps?: number; // Defaults to 18 (18 Mbps)
   aspectRatio: number; // Default 16 / 9 for 16-inch Looking Glass
   targetFrameCount: number; // Default COLS * 6 = 48 views
   cropRegion?: Crop; // Saved react-image-crop box from setup
@@ -182,6 +186,8 @@ export function createDefaultEventConfig(
     includeLogoInLoop: false,
     logoLoopEveryN: 4,
     logoImageDataUrl: undefined,
+    cameraResolution: '4k',
+    videoBitrateMbps: 18,
     ...overrides,
   };
 }
