@@ -322,7 +322,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     setEditorStep('focus');
   };
 
-// Helper to resolve the active frame list (only re-extract when on Trim step or no frames yet)
+  // Helper to resolve the active frame list (only re-extract when on Trim step or no frames yet)
   const getWorkingFrames = async (): Promise<HTMLCanvasElement[] | null> => {
     if (editorStep !== 'trim' && frames && frames.length > 0) {
       return frames;
@@ -341,6 +341,11 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     if (!selectedCapture) return;
     setSavingNotes(true);
     try {
+      let hasWritePermission = true;
+      if (event.dirHandle) {
+        hasWritePermission = await verifyDirectoryPermission(event.dirHandle, true);
+      }
+
       const trimmedTitleAppend = blocksTitleAppend.trim() || undefined;
       const trimmedDescription = blocksDescription.trim() || undefined;
       const trimmedPrivateNotes = privateNotes.trim() || undefined;
@@ -353,7 +358,15 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       if (updated) {
         setSelectedCapture(updated);
       }
-      await syncGuestbookJsonToEventDir(event);
+
+      if (hasWritePermission) {
+        await syncGuestbookJsonToEventDir(event);
+      } else {
+        toast.warn(
+          'Notes saved in browser, but folder write permission was denied—guestbook JSON was not updated.'
+        );
+      }
+
       await loadCaptures();
       toast.success(
         `Saved notes locally for #${String(selectedCapture.sequenceNumber).padStart(3, '0')}`
