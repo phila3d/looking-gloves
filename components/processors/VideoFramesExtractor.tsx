@@ -74,8 +74,9 @@ export interface VideoFramesExtractorHandle {
 
 export interface VideoFramesExtractorProps {
   activated?: boolean;
-  onDone?: () => void;
+  onDone: () => void;
   initialFile?: File | null;
+  fallbackDurationSec?: number;
   hideFileInput?: boolean;
   reverseOrder?: boolean;
   extractorRef?: React.Ref<VideoFramesExtractorHandle>;
@@ -91,9 +92,29 @@ const buildTrimSignature = (
     .map((b) => b.toFixed(3))
     .join(',')}|${reversed}`;
 
-const resolveVideoDuration = (video: HTMLVideoElement): Promise<number> => {
-  if (Number.isFinite(video.duration) && video.duration > 0) {
-    return Promise.resolve(video.duration);
+const getFiniteVideoDuration = (video: HTMLVideoElement): number | null => {
+  if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 10000) {
+    return video.duration;
+  }
+  if (video.seekable && video.seekable.length > 0) {
+    const end = video.seekable.end(video.seekable.length - 1);
+    if (Number.isFinite(end) && end > 0 && end < 10000) {
+      return end;
+    }
+  }
+  if (Number.isFinite(video.currentTime) && video.currentTime > 0 && video.currentTime < 10000) {
+    return video.currentTime;
+  }
+  return null;
+};
+
+const resolveVideoDuration = (
+  video: HTMLVideoElement,
+  fallbackSec?: number
+): Promise<number> => {
+  const immediate = getFiniteVideoDuration(video);
+  if (immediate) {
+    return Promise.resolve(immediate);
   }
 
   return new Promise<number>((resolve) => {
@@ -104,17 +125,14 @@ const resolveVideoDuration = (video: HTMLVideoElement): Promise<number> => {
       video.removeEventListener('durationchange', onDurationReady);
       video.removeEventListener('timeupdate', onDurationReady);
       video.removeEventListener('seeked', onSeeked);
-      const resolved =
-        Number.isFinite(video.duration) && video.duration > 0
-          ? video.duration
-          : video.currentTime > 0
-            ? video.currentTime
-            : 3.0;
-      resolve(resolved);
+      const found = getFiniteVideoDuration(video);
+      const safeFallback =
+        fallbackSec && Number.isFinite(fallbackSec) && fallbackSec > 0 ? fallbackSec : 8.0;
+      resolve(found ?? safeFallback);
     };
 
     const onDurationReady = () => {
-      if (Number.isFinite(video.duration) && video.duration > 0) {
+      if (getFiniteVideoDuration(video)) {
         finish();
       }
     };
@@ -126,25 +144,24 @@ const resolveVideoDuration = (video: HTMLVideoElement): Promise<number> => {
     video.addEventListener('seeked', onSeeked);
 
     try {
-      video.currentTime = 1e101;
+      video.currentTime = 999999;
     } catch {
       finish();
     }
 
-    window.setTimeout(finish, 1500);
+    window.setTimeout(finish, 2000);
   });
 };
 
-export const VideoFramesExtractor: ((
-  props: VideoFramesExtractorProps
-) => JSX.Element | null) & { title: string } = ({
+const VideoFramesExtractorComponent = ({
   activated,
   onDone,
   initialFile,
+  fallbackDurationSec,
   hideFileInput = false,
   reverseOrder = false,
   extractorRef,
-}) => {
+}: VideoFramesExtractorProps): JSX.Element | null => {
   const { updateProgress } = useProgress();
   const { frames: sequenceFrames, sourceFrames, setSourceFrames, setFrames } = useSequence();
   const { setSourceInfo } = useSource();
@@ -228,7 +245,7 @@ export const VideoFramesExtractor: ((
     const video = videoRef.current;
     if (!video) return;
 
-    const videoDuration = await resolveVideoDuration(video);
+    const videoDuration = await resolveVideoDuration(video, fallbackDurationSec);
     if (!videoRef.current) return;
 
     setDuration(videoDuration);
@@ -248,14 +265,35 @@ export const VideoFramesExtractor: ((
     videoRef.current.playbackRate = playbackSpeed;
   };
 
+  const handleDurationChange = () => {
+    const video = videoRef.current;
+    if (!video || processingRef.current) return;
+
+    const d = video.duration;
+    if (Number.isFinite(d) && d > 0 && d < 10000) {
+      if (!Number.isFinite(duration) || duration <= 0 || Math.abs(d - duration) > 0.25) {
+        setDuration(d);
+        const [start, , end] = timeRangeRef.current;
+        if (!Number.isFinite(end) || end <= 0 || end > d || (start === 0 && end === duration)) {
+          const mid = d / 2;
+          const nextRange: [number, number, number] = [0, mid, d];
+          setTimeRange(nextRange);
+          timeRangeRef.current = nextRange;
+        }
+      }
+    }
+  };
+
   const handleTimeUpdate = () => {
     if (processingRef.current || !isLoaded || !videoRef.current) return;
 
     const [start, , end] = timeRangeRef.current;
     const cur = videoRef.current.currentTime;
-    setCurrentTime(cur);
+    if (Number.isFinite(cur)) {
+      setCurrentTime(cur);
+    }
 
-    if (isPlaying && cur >= end) {
+    if (isPlaying && Number.isFinite(end) && cur >= end) {
       videoRef.current.currentTime = start;
     }
   };
@@ -692,6 +730,7 @@ export const VideoFramesExtractor: ((
           playsInline
           className="w-full max-h-[60vh] object-contain mx-auto"
           onLoadedMetadata={onVideoMetadataLoaded}
+          onDurationChange={handleDurationChange}
           onTimeUpdate={handleTimeUpdate}
           onSeeked={onVideoSeeked}
         />
@@ -879,4 +918,6 @@ export const VideoFramesExtractor: ((
   );
 };
 
-VideoFramesExtractor.title = 'Extract video frames';
+export const VideoFramesExtractor = Object.assign(VideoFramesExtractorComponent, {
+  title: 'Extract video frames',
+});
