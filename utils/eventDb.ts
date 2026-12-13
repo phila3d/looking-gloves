@@ -402,6 +402,7 @@ export async function syncGuestbookJsonToEventDir(event: EventConfig): Promise<v
         status: c.status,
         blocksSyncStatus: c.blocksSyncStatus,
         blocksHologramId: c.blocksHologramId || null,
+        blocksPermalink: c.blocksPermalink || null,
         blocksTitleAppend: c.blocksTitleAppend || '',
         blocksDescription: c.blocksDescription || '',
         privateNotes: c.privateNotes || '',
