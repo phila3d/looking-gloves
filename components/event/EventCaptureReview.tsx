@@ -247,7 +247,8 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
         const objectUrl = URL.createObjectURL(thumbBlob);
         thumbUrlsRef.current[item.id] = objectUrl;
-        setThumbnails((prev) => ({ ...prev, [item.id]: objectUrl }));
+        // Snapshot synchronously so ES5 async loop compilation cannot shift item.id across awaits
+        setThumbnails({ ...thumbUrlsRef.current });
       }
     })();
 
@@ -599,7 +600,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         }
         const nextThumbUrl = URL.createObjectURL(thumbBlob);
         thumbUrlsRef.current[selectedCapture.id] = nextThumbUrl;
-        setThumbnails((prev) => ({ ...prev, [selectedCapture.id]: nextThumbUrl }));
+        setThumbnails({ ...thumbUrlsRef.current });
       }
 
       // Push finalized Quilt immediately to the 16" display
@@ -809,7 +810,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                     <img
                       src={thumbnails[cap.id]}
                       alt={`Capture #${cap.sequenceNumber}`}
-                      className="w-full h-full object-cover"
+                      className="m-0 block w-full h-full object-cover"
                     />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-[10px] opacity-60">
