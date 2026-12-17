@@ -3,10 +3,19 @@ import React, { useEffect, useRef, useState } from 'react';
 import { IconButton } from '@/components/common/IconButton';
 import { LightFieldFocusViewer } from '@/components/common/LightFieldFocusViewer';
 import { useSequence } from '@/components/editor/useSequence';
-import { SequenceProcessorInfo } from './types';
 
-export const LightFieldFocusEditor: SequenceProcessorInfo = ({ activated, onDone }) => {
-  const { focus, setFocus, frames, enforceOrder } = useSequence();
+export interface LightFieldFocusEditorProps {
+  activated?: boolean;
+  onDone: () => void;
+  commitOnChange?: boolean;
+}
+
+const LightFieldFocusEditorComponent = ({
+  activated,
+  onDone,
+  commitOnChange = false,
+}: LightFieldFocusEditorProps): JSX.Element | null => {
+  const { focus, setFocus, frames } = useSequence();
   const [adjustedFocus, setAdjustedFocus] = useState<number>(focus ?? 0);
 
   const latestFocusRef = useRef<number>(adjustedFocus);
@@ -22,16 +31,27 @@ export const LightFieldFocusEditor: SequenceProcessorInfo = ({ activated, onDone
       setAdjustedFocus(initial);
       latestFocusRef.current = initial;
     } else if (!activated && wasActivatedRef.current && !confirmedRef.current) {
-      setFocus(latestFocusRef.current);
+      if (!commitOnChange) {
+        setFocus(latestFocusRef.current);
+      }
     }
     wasActivatedRef.current = Boolean(activated);
-  }, [activated, focus, setFocus]);
+  }, [activated, focus, setFocus, commitOnChange]);
+
+  // Keep slider synced if focus is hydrated asynchronously while already active in Event Mode
+  useEffect(() => {
+    if (activated && commitOnChange && (focus ?? 0) !== latestFocusRef.current) {
+      const next = focus ?? 0;
+      setAdjustedFocus(next);
+      latestFocusRef.current = next;
+    }
+  }, [activated, commitOnChange, focus]);
 
   const onFocusChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextVal = parseFloat(e.target.value);
     setAdjustedFocus(nextVal);
     latestFocusRef.current = nextVal;
-    if (enforceOrder) {
+    if (commitOnChange) {
       setFocus(nextVal);
     }
   };
@@ -39,7 +59,7 @@ export const LightFieldFocusEditor: SequenceProcessorInfo = ({ activated, onDone
   const onConfirm = () => {
     confirmedRef.current = true;
     setFocus(adjustedFocus);
-    onDone?.();
+    onDone();
   };
 
   if (!activated) return null;
@@ -83,4 +103,6 @@ export const LightFieldFocusEditor: SequenceProcessorInfo = ({ activated, onDone
   );
 };
 
-LightFieldFocusEditor.title = 'Edit focus';
+export const LightFieldFocusEditor = Object.assign(LightFieldFocusEditorComponent, {
+  title: 'Edit focus',
+});

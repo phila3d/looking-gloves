@@ -120,6 +120,9 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   const { blocksClient, loggedIn } = useBlocksAPI();
   const {
     frames,
+    setSourceFrames,
+    setFrames,
+    setRange,
     focus,
     setFocus,
     cropRegion,
@@ -153,6 +156,12 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const [savingNotes, setSavingNotes] = useState<boolean>(false);
 
+  // Ensure enforceOrder is active before applying signed saved focus values
+  const [orderEnforced, setOrderEnforced] = useState<boolean>(false);
+  const [pendingFocusSync, setPendingFocusSync] = useState<{ id: string; value: number } | null>(
+    null
+  );
+
   // Per-capture guest metadata & local follow-up notes
   const [blocksTitleAppend, setBlocksTitleAppend] = useState<string>(
     initialCapture?.blocksTitleAppend || ''
@@ -174,6 +183,19 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   const hydratedInitialIdRef = useRef<string | null>(null);
   const extractorRef = useRef<VideoFramesExtractorHandle | null>(null);
   const thumbUrlsRef = useRef<Record<string, string>>({});
+
+  // Lock enforceOrder on mount so signed negative focus values are preserved accurately
+  useEffect(() => {
+    setEnforceOrder(true);
+    setOrderEnforced(true);
+  }, [setEnforceOrder]);
+
+  // Apply queued saved focus once enforceOrder is active in useSequence's setFocus closure
+  useEffect(() => {
+    if (!orderEnforced || !pendingFocusSync) return;
+    setFocus(pendingFocusSync.value);
+    setPendingFocusSync(null);
+  }, [orderEnforced, pendingFocusSync, setFocus]);
 
   // Load capture records only (zero image decoding until filmstrip is actually expanded)
   const loadCaptures = useCallback(async () => {
@@ -256,7 +278,12 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         return;
       }
 
-      reset();
+      // Clear previous frames without turning enforceOrder off
+      setSourceFrames(undefined);
+      setFrames(undefined);
+      setRange(undefined);
+      setEnforceOrder(true);
+
       setLoadingVideo(true);
       setActiveDisplayId(null);
       setIsPreviewOnDisplay(false);
@@ -273,8 +300,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         )
       );
       setEditorStep('trim');
-      setEnforceOrder(true);
-      setFocus(capture.convergenceOffset || 0);
+      setPendingFocusSync({ id: capture.id, value: capture.convergenceOffset || 0 });
       setCropRegion(capture.cropRegion || event.cropRegion);
 
       // Show "Processing hologram..." on the 16" display while loading editor, then release splash canvas
@@ -530,7 +556,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
   };
 
-  // Button 2: Finalize, write PNG + tiny thumbnail to disk, persist trim points, push to 16" display & hand off to Spotlight
+  // Button 2: Finalize, write PNG + tiny thumbnail to disk, persist trim/focus/crop/aspect, push to 16" display & hand off to Spotlight
   const handleFinalizeAndDisplay = async () => {
     if (!selectedCapture || !event.dirHandle) return;
     setSaving(true);
@@ -547,7 +573,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       const effectiveAspect = getQuiltTileAspect(
         workingFrames[0],
         cropRegion,
-        event.aspectRatio
+        selectedCapture.aspectRatio || event.aspectRatio
       );
 
       // reverseOrder is already applied to workingFrames during extraction in VideoFramesExtractor
@@ -555,7 +581,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         focus,
         cropRegion,
         reverseOrder: false,
-        targetAspectRatio: event.aspectRatio,
+        targetAspectRatio: effectiveAspect,
       });
 
       const quiltBlob = await canvasToPngBlob(quiltCanvas);
@@ -978,11 +1004,14 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
               />
               <LightFieldFocusEditor
                 activated={editorStep === 'focus'}
+                commitOnChange
                 onDone={() => setEditorStep('crop')}
               />
               <LightFieldCropEditor
                 activated={editorStep === 'crop'}
                 hideConfirmButton
+                captureKey={selectedCapture.id}
+                initialAspectRatio={selectedCapture.aspectRatio}
                 onDone={handleFinalizeAndDisplay}
               />
 
