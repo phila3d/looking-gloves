@@ -68,8 +68,16 @@ const StyledSlider = styled(Slider)<{ showcenter: string }>`
   }
 `;
 
+export interface VideoFramesExtractorTrimState {
+  startSec: number;
+  centerSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
 export interface VideoFramesExtractorHandle {
   ensureExtracted: () => Promise<HTMLCanvasElement[] | null>;
+  getTrimState: () => VideoFramesExtractorTrimState | null;
 }
 
 export interface VideoFramesExtractorProps {
@@ -77,6 +85,8 @@ export interface VideoFramesExtractorProps {
   onDone: () => void;
   initialFile?: File | null;
   fallbackDurationSec?: number;
+  initialTrimStartSec?: number;
+  initialTrimEndSec?: number;
   hideFileInput?: boolean;
   reverseOrder?: boolean;
   extractorRef?: React.Ref<VideoFramesExtractorHandle>;
@@ -91,6 +101,33 @@ const buildTrimSignature = (
   `${range[0].toFixed(4)}|${range[1].toFixed(4)}|${range[2].toFixed(4)}|${centerMode}|${blinks
     .map((b) => b.toFixed(3))
     .join(',')}|${reversed}`;
+
+const computeInitialRange = (
+  videoDuration: number,
+  trimStartOffset?: number,
+  trimEndOffset?: number
+): [number, number, number] => {
+  const safeDur = Number.isFinite(videoDuration) && videoDuration > 0 ? videoDuration : 8.0;
+  const rawStart =
+    typeof trimStartOffset === 'number' && Number.isFinite(trimStartOffset) && trimStartOffset > 0
+      ? trimStartOffset
+      : 0;
+  const rawEndOffset =
+    typeof trimEndOffset === 'number' && Number.isFinite(trimEndOffset) && trimEndOffset > 0
+      ? trimEndOffset
+      : 0;
+
+  let start = Math.max(0, Math.min(rawStart, Math.max(0, safeDur - 0.1)));
+  let end = Math.max(0.1, Math.min(safeDur, safeDur - rawEndOffset));
+
+  if (end - start < 0.1) {
+    start = 0;
+    end = safeDur;
+  }
+
+  const mid = (start + end) / 2;
+  return [start, mid, end];
+};
 
 const getFiniteVideoDuration = (video: HTMLVideoElement): number | null => {
   if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 10000) {
@@ -158,6 +195,8 @@ const VideoFramesExtractorComponent = ({
   onDone,
   initialFile,
   fallbackDurationSec,
+  initialTrimStartSec,
+  initialTrimEndSec,
   hideFileInput = false,
   reverseOrder = false,
   extractorRef,
@@ -169,6 +208,7 @@ const VideoFramesExtractorComponent = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const sliderContainerRef = useRef<HTMLDivElement>(null);
   const isDraggingThumbRef = useRef<boolean>(false);
+  const userTouchedTrimRef = useRef<boolean>(false);
   const [files, setFiles] = useState<FileList | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -180,6 +220,9 @@ const VideoFramesExtractorComponent = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [duration, setDuration] = useState(0);
+
+  const durationRef = useRef<number>(0);
+  durationRef.current = duration;
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [showCenterControl, setShowCenterControl] = useState(false);
@@ -218,9 +261,21 @@ const VideoFramesExtractorComponent = ({
     };
   }, []);
 
+  // Revoke video object URL on unmount so large raw WebM blobs never leak
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    return () => {
+      if (videoEl?.src && videoEl.src.startsWith('blob:')) {
+        URL.revokeObjectURL(videoEl.src);
+        videoEl.src = '';
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!initialFile && activated && (!sourceFrames || sourceFrames.length === 0)) {
       processingRef.current = false;
+      userTouchedTrimRef.current = false;
       setIsLoaded(false);
       setProcessing(false);
       setIsPlaying(false);
@@ -249,19 +304,23 @@ const VideoFramesExtractorComponent = ({
     if (!videoRef.current) return;
 
     setDuration(videoDuration);
+    durationRef.current = videoDuration;
 
-    const mid = videoDuration / 2;
-    const initialRange: [number, number, number] = [0, mid, videoDuration];
+    const initialRange = computeInitialRange(
+      videoDuration,
+      initialTrimStartSec,
+      initialTrimEndSec
+    );
     setTimeRange(initialRange);
     timeRangeRef.current = initialRange;
-    setCurrentTime(mid);
+    setCurrentTime(initialRange[1]);
     setIsLoaded(true);
 
     const { videoWidth, videoHeight } = videoRef.current;
     frameWidth.current = Math.floor(Math.min(videoWidth, maxFrameWidth));
     frameHeight.current = Math.floor((frameWidth.current / videoWidth) * videoHeight);
 
-    videoRef.current.currentTime = mid;
+    videoRef.current.currentTime = initialRange[1];
     videoRef.current.playbackRate = playbackSpeed;
   };
 
@@ -273,12 +332,22 @@ const VideoFramesExtractorComponent = ({
     if (Number.isFinite(d) && d > 0 && d < 10000) {
       if (!Number.isFinite(duration) || duration <= 0 || Math.abs(d - duration) > 0.25) {
         setDuration(d);
-        const [start, , end] = timeRangeRef.current;
-        if (!Number.isFinite(end) || end <= 0 || end > d || (start === 0 && end === duration)) {
-          const mid = d / 2;
-          const nextRange: [number, number, number] = [0, mid, d];
+        durationRef.current = d;
+
+        if (!userTouchedTrimRef.current) {
+          const nextRange = computeInitialRange(d, initialTrimStartSec, initialTrimEndSec);
           setTimeRange(nextRange);
           timeRangeRef.current = nextRange;
+        } else {
+          const [start, center, end] = timeRangeRef.current;
+          if (!Number.isFinite(end) || end <= 0 || end > d) {
+            const clampedStart = Math.max(0, Math.min(start, Math.max(0, d - 0.1)));
+            const clampedEnd = Math.min(d, Math.max(clampedStart + 0.1, end || d));
+            const clampedCenter = Math.max(clampedStart, Math.min(clampedEnd, center));
+            const nextRange: [number, number, number] = [clampedStart, clampedCenter, clampedEnd];
+            setTimeRange(nextRange);
+            timeRangeRef.current = nextRange;
+          }
         }
       }
     }
@@ -362,6 +431,8 @@ const VideoFramesExtractorComponent = ({
   const handleSliderChange = (_: Event, newValue: number | number[], activeThumb: number) => {
     if (!isDraggingThumbRef.current || !Array.isArray(newValue)) return;
 
+    userTouchedTrimRef.current = true;
+
     if (videoRef.current && isPlaying) {
       videoRef.current.pause();
       setIsPlaying(false);
@@ -398,6 +469,7 @@ const VideoFramesExtractorComponent = ({
 
   const setAsCenterView = () => {
     if (!videoRef.current) return;
+    userTouchedTrimRef.current = true;
     const cur = videoRef.current.currentTime;
     let [start, , end] = timeRangeRef.current;
 
@@ -410,6 +482,7 @@ const VideoFramesExtractorComponent = ({
   };
 
   const equalizeDurations = () => {
+    userTouchedTrimRef.current = true;
     const [start, center, end] = timeRangeRef.current;
     const leftDur = center - start;
     const rightDur = end - center;
@@ -584,6 +657,17 @@ const VideoFramesExtractorComponent = ({
         startExtraction(timeRangeRef.current, false);
       });
     },
+    getTrimState: () => {
+      const dur = durationRef.current;
+      if (!Number.isFinite(dur) || dur <= 0) return null;
+      const [startSec, centerSec, endSec] = timeRangeRef.current;
+      return {
+        startSec,
+        centerSec,
+        endSec,
+        durationSec: dur,
+      };
+    },
   }));
 
   const handleConfirmClick = () => {
@@ -635,12 +719,13 @@ const VideoFramesExtractorComponent = ({
     const activeFile = initialFile || files?.[0];
     if (!activeFile) return;
 
-    if (videoRef.current?.src) {
+    if (videoRef.current?.src && videoRef.current.src.startsWith('blob:')) {
       URL.revokeObjectURL(videoRef.current.src);
       videoRef.current.src = '';
     }
 
     processingRef.current = false;
+    userTouchedTrimRef.current = false;
     setIsLoaded(false);
     setProcessing(false);
     setIsPlaying(false);

@@ -40,6 +40,77 @@ export interface EventCaptureReviewProps {
   onFinalized?: (capture: EventCaptureRecord) => void;
 }
 
+function releaseCanvas(canvas: HTMLCanvasElement | null | undefined) {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function getThumbFileName(quiltFileName: string): string {
+  if (/_quilt\.png$/i.test(quiltFileName)) {
+    return quiltFileName.replace(/_quilt\.png$/i, '_thumb.jpg');
+  }
+  return `${quiltFileName}.thumb.jpg`;
+}
+
+async function createThumbBlobFromCanvas(
+  source: HTMLCanvasElement,
+  maxWidth = 360
+): Promise<Blob> {
+  const scale = Math.min(1, maxWidth / Math.max(1, source.width));
+  const w = Math.max(1, Math.round(source.width * scale));
+  const h = Math.max(1, Math.round(source.height * scale));
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = w;
+  thumbCanvas.height = h;
+  try {
+    const ctx = thumbCanvas.getContext('2d')!;
+    ctx.drawImage(source, 0, 0, w, h);
+    return await canvasToBlob(thumbCanvas, 0.78);
+  } finally {
+    releaseCanvas(thumbCanvas);
+  }
+}
+
+async function createThumbBlobFromQuiltFile(
+  file: Blob,
+  viewCount: number,
+  maxWidth = 360
+): Promise<Blob> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = (err) => reject(err);
+      el.src = url;
+    });
+
+    const safeViews = Math.max(1, viewCount || COLS * 6);
+    const rows = Math.max(1, Math.ceil(safeViews / COLS));
+    const tileW = img.naturalWidth / COLS;
+    const tileH = img.naturalHeight / rows;
+    const mid = Math.floor(safeViews / 2);
+    const col = mid % COLS;
+    const row = rows - 1 - Math.floor(mid / COLS);
+
+    const targetW = Math.min(maxWidth, Math.max(1, Math.round(tileW)));
+    const targetH = Math.max(1, Math.round((targetW * tileH) / Math.max(1, tileW)));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    try {
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(img, col * tileW, row * tileH, tileW, tileH, 0, 0, targetW, targetH);
+      return await canvasToBlob(canvas, 0.78);
+    } finally {
+      releaseCanvas(canvas);
+    }
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   event,
   initialCapture,
@@ -102,32 +173,72 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
   const hydratedInitialIdRef = useRef<string | null>(null);
   const extractorRef = useRef<VideoFramesExtractorHandle | null>(null);
+  const thumbUrlsRef = useRef<Record<string, string>>({});
 
+  // Load capture records only (zero image decoding until filmstrip is actually expanded)
   const loadCaptures = useCallback(async () => {
-    const ok = await verifyDirectoryPermission(event.dirHandle, true);
+    await verifyDirectoryPermission(event.dirHandle, true);
     const items = await listCapturesForEvent(event.id);
     setAllCaptures(items);
-
-    if (ok && event.dirHandle) {
-      const thumbs: Record<string, string> = {};
-      for (const item of items) {
-        try {
-          const file = await readFileFromEventDir(event.dirHandle, item.quiltFileName);
-          thumbs[item.id] = URL.createObjectURL(file);
-        } catch {
-          // Skip missing file
-        }
-      }
-      setThumbnails(thumbs);
-    }
   }, [event]);
 
   useEffect(() => {
     loadCaptures();
   }, [loadCaptures]);
 
+  const visibleCaptures = useMemo(
+    () => allCaptures.filter((c) => (showDiscarded ? true : c.status !== 'discarded')),
+    [allCaptures, showDiscarded]
+  );
+
+  // Lazily load lightweight ~15 KB JPEG thumbnails ONLY when filmstrip is visible
+  useEffect(() => {
+    if (isFilmstripCollapsed || !event.dirHandle || visibleCaptures.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      const ok = await verifyDirectoryPermission(event.dirHandle, false);
+      if (!ok || !event.dirHandle || cancelled) return;
+
+      for (const item of visibleCaptures) {
+        if (cancelled) return;
+        if (thumbUrlsRef.current[item.id]) continue;
+
+        const thumbFileName = getThumbFileName(item.quiltFileName);
+        let thumbBlob: Blob | null = null;
+
+        try {
+          thumbBlob = await readFileFromEventDir(event.dirHandle, thumbFileName);
+        } catch {
+          // Backfill tiny thumbnail once from legacy Quilt PNG if available
+          try {
+            const quiltFile = await readFileFromEventDir(event.dirHandle, item.quiltFileName);
+            if (cancelled) return;
+            thumbBlob = await createThumbBlobFromQuiltFile(quiltFile, item.viewCount);
+            writeBlobToEventDir(event.dirHandle, thumbFileName, thumbBlob).catch(() => {});
+          } catch {
+            // Draft capture without a Quilt yet — skip cleanly
+          }
+        }
+
+        if (cancelled || !thumbBlob) continue;
+
+        const objectUrl = URL.createObjectURL(thumbBlob);
+        thumbUrlsRef.current[item.id] = objectUrl;
+        setThumbnails((prev) => ({ ...prev, [item.id]: objectUrl }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isFilmstripCollapsed, visibleCaptures, event.dirHandle]);
+
+  // Revoke all thumbnail object URLs and reset sequence on unmount
   useEffect(() => {
     return () => {
+      Object.values(thumbUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+      thumbUrlsRef.current = {};
       reset();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -166,14 +277,16 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       setFocus(capture.convergenceOffset || 0);
       setCropRegion(capture.cropRegion || event.cropRegion);
 
-      // Show "Processing hologram..." on the 16" display while loading editor
+      // Show "Processing hologram..." on the 16" display while loading editor, then release splash canvas
       const splash = buildStatusSplashQuilt('Processing hologram...', 'Adjusting timing & depth', {
         viewCount: capture.viewCount,
         aspectRatio: capture.aspectRatio,
         popPx: 26,
         accentColor: '#a855f7',
       });
-      holoplayClient.showQuiltImage(splash, capture.viewCount, { silent: true });
+      holoplayClient
+        .showQuiltImage(splash, capture.viewCount, { silent: true })
+        .finally(() => releaseCanvas(splash));
 
       try {
         const videoFile = await readFileFromEventDir(event.dirHandle, capture.rawVideoFileName);
@@ -197,6 +310,15 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
   }, [initialCapture, openCaptureForEdit]);
 
+  const handleBack = async () => {
+    try {
+      await holoplayClient.clearDisplay({ silent: true });
+    } catch {
+      // Ignore Bridge offline errors
+    }
+    onBack();
+  };
+
   const handleTogglePushSavedQuilt = async (capture: EventCaptureRecord) => {
     if (!event.dirHandle) return;
 
@@ -207,14 +329,17 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       return;
     }
 
+    let canvas: HTMLCanvasElement | null = null;
     try {
       const file = await readFileFromEventDir(event.dirHandle, capture.quiltFileName);
-      const canvas = await drawBlobToCanvas(file);
+      canvas = await drawBlobToCanvas(file);
       await holoplayClient.showQuiltImage(canvas, capture.viewCount, { silent: true });
       setActiveDisplayId(capture.id);
       toast.success(`Showing #${String(capture.sequenceNumber).padStart(3, '0')} on 16" display`);
     } catch {
-      toast.error('Could not read Quilt PNG from folder.');
+      toast.error('Finalize this draft first to build its Quilt PNG.');
+    } finally {
+      releaseCanvas(canvas);
     }
   };
 
@@ -230,9 +355,10 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
 
     setUploadingCaptureId(capture.id);
+    let quiltCanvas: HTMLCanvasElement | null = null;
     try {
       const quiltFile = await readFileFromEventDir(event.dirHandle, capture.quiltFileName);
-      const quiltCanvas = await drawBlobToCanvas(quiltFile);
+      quiltCanvas = await drawBlobToCanvas(quiltFile);
       const jpegBlob = await canvasToBlob(quiltCanvas, 0.92);
       const jpegFile = new File(
         [jpegBlob],
@@ -282,8 +408,9 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         blocksError: err instanceof Error ? err.message : 'Blocks upload failed',
       });
       await loadCaptures();
-      toast.error('Failed to upload capture to Blocks.');
+      toast.error('Failed to upload capture to Blocks (finalize draft first if unsaved).');
     } finally {
+      releaseCanvas(quiltCanvas);
       setUploadingCaptureId(null);
     }
   };
@@ -341,11 +468,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     if (!selectedCapture) return;
     setSavingNotes(true);
     try {
-      let hasWritePermission = true;
-      if (event.dirHandle) {
-        hasWritePermission = await verifyDirectoryPermission(event.dirHandle, true);
-      }
-
       const trimmedTitleAppend = blocksTitleAppend.trim() || undefined;
       const trimmedDescription = blocksDescription.trim() || undefined;
       const trimmedPrivateNotes = privateNotes.trim() || undefined;
@@ -358,15 +480,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       if (updated) {
         setSelectedCapture(updated);
       }
-
-      if (hasWritePermission) {
-        await syncGuestbookJsonToEventDir(event);
-      } else {
-        toast.warn(
-          'Notes saved in browser, but folder write permission was denied—guestbook JSON was not updated.'
-        );
-      }
-
+      await syncGuestbookJsonToEventDir(event);
       await loadCaptures();
       toast.success(
         `Saved notes locally for #${String(selectedCapture.sequenceNumber).padStart(3, '0')}`
@@ -388,6 +502,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
 
     setPreviewing(true);
+    let quiltCanvas: HTMLCanvasElement | null = null;
     try {
       const workingFrames = await getWorkingFrames();
       if (!workingFrames || workingFrames.length === 0) {
@@ -396,7 +511,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       }
 
       // reverseOrder is already applied to workingFrames during extraction in VideoFramesExtractor
-      const quiltCanvas = buildQuiltCanvas(workingFrames, {
+      quiltCanvas = buildQuiltCanvas(workingFrames, {
         focus,
         cropRegion,
         reverseOrder: false,
@@ -410,20 +525,24 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       console.error('Preview failed:', err);
       toast.error('Failed to build preview Quilt.');
     } finally {
+      releaseCanvas(quiltCanvas);
       setPreviewing(false);
     }
   };
 
-  // Button 2: Finalize, write PNG to disk, push to 16" display, optionally upload to Blocks, and hand off to Spotlight
+  // Button 2: Finalize, write PNG + tiny thumbnail to disk, persist trim points, push to 16" display & hand off to Spotlight
   const handleFinalizeAndDisplay = async () => {
     if (!selectedCapture || !event.dirHandle) return;
     setSaving(true);
+    let quiltCanvas: HTMLCanvasElement | null = null;
     try {
       const workingFrames = await getWorkingFrames();
       if (!workingFrames || workingFrames.length === 0) {
         toast.warn('No frames extracted yet.');
         return;
       }
+
+      const trimState = extractorRef.current?.getTrimState() ?? null;
 
       const effectiveAspect = getQuiltTileAspect(
         workingFrames[0],
@@ -432,7 +551,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       );
 
       // reverseOrder is already applied to workingFrames during extraction in VideoFramesExtractor
-      const quiltCanvas = buildQuiltCanvas(workingFrames, {
+      quiltCanvas = buildQuiltCanvas(workingFrames, {
         focus,
         cropRegion,
         reverseOrder: false,
@@ -441,6 +560,21 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
       const quiltBlob = await canvasToPngBlob(quiltCanvas);
       await writeBlobToEventDir(event.dirHandle, selectedCapture.quiltFileName, quiltBlob);
+
+      // Write lightweight center-view JPEG thumbnail so filmstrip stays O(1) memory
+      const midFrame = workingFrames[Math.floor(workingFrames.length / 2)];
+      if (midFrame) {
+        const thumbBlob = await createThumbBlobFromCanvas(midFrame);
+        const thumbFileName = getThumbFileName(selectedCapture.quiltFileName);
+        await writeBlobToEventDir(event.dirHandle, thumbFileName, thumbBlob);
+
+        if (thumbUrlsRef.current[selectedCapture.id]) {
+          URL.revokeObjectURL(thumbUrlsRef.current[selectedCapture.id]);
+        }
+        const nextThumbUrl = URL.createObjectURL(thumbBlob);
+        thumbUrlsRef.current[selectedCapture.id] = nextThumbUrl;
+        setThumbnails((prev) => ({ ...prev, [selectedCapture.id]: nextThumbUrl }));
+      }
 
       // Push finalized Quilt immediately to the 16" display
       await holoplayClient.showQuiltImage(quiltCanvas, workingFrames.length, { silent: true });
@@ -460,6 +594,13 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         blocksDescription: trimmedDescription,
         privateNotes: trimmedPrivateNotes,
       };
+
+      // Persist exact in/out trim points so Re-Edit opens right back on these handles
+      if (trimState && Number.isFinite(trimState.durationSec) && trimState.durationSec > 0) {
+        updated.durationSec = trimState.durationSec;
+        updated.trimStartSec = Math.max(0, trimState.startSec);
+        updated.trimEndSec = Math.max(0, trimState.durationSec - trimState.endSec);
+      }
 
       // Upload updated Quilt to Blocks only if Send to Blocks & Playlist is checked
       if (sendToBlocks) {
@@ -527,6 +668,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       console.error('Failed to finalize capture:', err);
       toast.error('Failed to finalize and save Quilt.');
     } finally {
+      releaseCanvas(quiltCanvas);
       setSaving(false);
     }
   };
@@ -539,9 +681,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }).title;
   }, [selectedCapture, event.name, blocksTitleAppend, blocksDescription]);
 
-  const visibleCaptures = allCaptures.filter((c) =>
-    showDiscarded ? true : c.status !== 'discarded'
-  );
   const discardedCount = allCaptures.filter((c) => c.status === 'discarded').length;
 
   return (
@@ -597,7 +736,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
             </button>
           )}
 
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onBack}>
+          <button type="button" className="btn btn-xs btn-ghost" onClick={handleBack}>
             ← Back
           </button>
         </div>
@@ -830,6 +969,9 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                 extractorRef={extractorRef}
                 activated={editorStep === 'trim'}
                 initialFile={rawVideoFile}
+                fallbackDurationSec={selectedCapture.durationSec}
+                initialTrimStartSec={selectedCapture.trimStartSec}
+                initialTrimEndSec={selectedCapture.trimEndSec}
                 hideFileInput
                 reverseOrder={reverseOrder}
                 onDone={handleTrimDone}

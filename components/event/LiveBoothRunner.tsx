@@ -45,12 +45,45 @@ type BoothStage = 'idle' | 'countdown' | 'capturing' | 'processing' | 'spotlight
 interface LoopEntry {
   id: string;
   label: string;
-  canvas: HTMLCanvasElement;
+  fileName?: string;
+  isLogoBumper?: boolean;
   viewCount: number;
   isIntro: boolean;
 }
 
 const MANUAL_CEILING_SEC = 90;
+
+function releaseCanvas(canvas: HTMLCanvasElement | null | undefined) {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function getThumbFileName(quiltFileName: string): string {
+  if (/_quilt\.png$/i.test(quiltFileName)) {
+    return quiltFileName.replace(/_quilt\.png$/i, '_thumb.jpg');
+  }
+  return `${quiltFileName}.thumb.jpg`;
+}
+
+async function createThumbBlobFromCanvas(
+  source: HTMLCanvasElement,
+  maxWidth = 360
+): Promise<Blob> {
+  const scale = Math.min(1, maxWidth / Math.max(1, source.width));
+  const w = Math.max(1, Math.round(source.width * scale));
+  const h = Math.max(1, Math.round(source.height * scale));
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = w;
+  thumbCanvas.height = h;
+  try {
+    const ctx = thumbCanvas.getContext('2d')!;
+    ctx.drawImage(source, 0, 0, w, h);
+    return await canvasToBlob(thumbCanvas, 0.78);
+  } finally {
+    releaseCanvas(thumbCanvas);
+  }
+}
 
 function playBeep(freq = 880, durationMs = 140) {
   try {
@@ -171,6 +204,8 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   const capturingSplashRef = useRef<HTMLCanvasElement | null>(null);
   const processingSplashRef = useRef<HTMLCanvasElement | null>(null);
   const spotlightQuiltCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wiggleUrlsRef = useRef<string[]>([]);
+  const navigatingToEditorRef = useRef<boolean>(false);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const captureTimeoutRef = useRef<number | null>(null);
@@ -182,6 +217,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     ? Math.max(3, event.passDurationSec || 15)
     : MANUAL_CEILING_SEC;
 
+  // Push finalized manual capture to 16" display once, then immediately release temporary canvas
   useEffect(() => {
     if (!initialSpotlightCapture) return;
     onSpotlightConsumed?.();
@@ -189,19 +225,22 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     let cancelled = false;
     (async () => {
       if (!event.dirHandle) return;
+      let tempCanvas: HTMLCanvasElement | null = null;
       try {
         const file = await readFileFromEventDir(
           event.dirHandle,
           initialSpotlightCapture.quiltFileName
         );
-        const canvas = await drawBlobToCanvas(file);
         if (cancelled) return;
-        spotlightQuiltCanvasRef.current = canvas;
-        await holoplayClient.showQuiltImage(canvas, initialSpotlightCapture.viewCount, {
+        tempCanvas = await drawBlobToCanvas(file);
+        if (cancelled) return;
+        await holoplayClient.showQuiltImage(tempCanvas, initialSpotlightCapture.viewCount, {
           silent: true,
         });
       } catch (err) {
         console.error('Failed to push finalized capture to 16" spotlight:', err);
+      } finally {
+        releaseCanvas(tempCanvas);
       }
     })();
 
@@ -209,6 +248,19 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Release temporary canvases/URLs and clear 16" display when leaving booth (not when entering Review editor)
+  useEffect(() => {
+    return () => {
+      wiggleUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      wiggleUrlsRef.current = [];
+      releaseCanvas(spotlightQuiltCanvasRef.current);
+      spotlightQuiltCanvasRef.current = null;
+      if (!navigatingToEditorRef.current) {
+        holoplayClient.clearDisplay({ silent: true }).catch(() => {});
+      }
+    };
   }, []);
 
   const resetSpotlightNoteFields = useCallback(() => {
@@ -225,9 +277,9 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     window.setTimeout(() => playBeep(1320, 260), 150);
   }, []);
 
-  // Pre-build 3D Z-pop status quilts once for instant display switching
+  // Pre-build 3D Z-pop status quilts once & release on change/unmount
   useEffect(() => {
-    capturingSplashRef.current = buildStatusSplashQuilt(
+    const capSplash = buildStatusSplashQuilt(
       'Capturing hologram...',
       'Hold steady & look at the camera',
       {
@@ -237,7 +289,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         accentColor: '#38bdf8',
       }
     );
-    processingSplashRef.current = buildStatusSplashQuilt(
+    const procSplash = buildStatusSplashQuilt(
       'Processing hologram...',
       'Stitching light-field views',
       {
@@ -247,11 +299,21 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         accentColor: '#a855f7',
       }
     );
+    capturingSplashRef.current = capSplash;
+    processingSplashRef.current = procSplash;
+
+    return () => {
+      releaseCanvas(capSplash);
+      releaseCanvas(procSplash);
+      if (capturingSplashRef.current === capSplash) capturingSplashRef.current = null;
+      if (processingSplashRef.current === procSplash) processingSplashRef.current = null;
+    };
   }, [event.targetFrameCount, event.aspectRatio]);
 
-  // Build 3D logo splash quilt for Loop Paused / idle logo bumpers
+  // Build 3D logo splash quilt for Loop Paused / idle logo bumpers & release on change/unmount
   useEffect(() => {
     let active = true;
+    let builtQuilt: HTMLCanvasElement | null = null;
     (async () => {
       const quilt = await buildLogoSplashQuilt(event.logoImageDataUrl, {
         viewCount: event.targetFrameCount,
@@ -261,11 +323,15 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         subtitle: event.name,
       });
       if (active) {
+        builtQuilt = quilt;
         setLogoSplashCanvas(quilt);
+      } else {
+        releaseCanvas(quilt);
       }
     })();
     return () => {
       active = false;
+      releaseCanvas(builtQuilt);
     };
   }, [
     event.logoImageDataUrl,
@@ -287,7 +353,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     }
   }, [event.standbyMode, event.targetFrameCount, logoSplashCanvas]);
 
-  // Hydrate loop queue from pinned intro assets + active captures
+  // Hydrate lightweight metadata-only loop queue (O(1) RAM: zero Quilt PNGs decoded here)
   const hydrateLoopQueue = useCallback(async () => {
     const ok = await verifyDirectoryPermission(event.dirHandle, false);
     setFolderGranted(ok);
@@ -304,12 +370,11 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     if (ok && event.dirHandle) {
       for (const intro of event.pinnedIntroAssets || []) {
         try {
-          const file = await readFileFromEventDir(event.dirHandle, intro.fileName);
-          const canvas = await drawBlobToCanvas(file);
+          await event.dirHandle.getFileHandle(intro.fileName, { create: false });
           entries.push({
             id: intro.id,
             label: intro.label,
-            canvas,
+            fileName: intro.fileName,
             viewCount: intro.viewCount,
             isIntro: true,
           });
@@ -320,35 +385,29 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 
       for (let idx = 0; idx < activeCaptures.length; idx++) {
         const cap = activeCaptures[idx];
-        try {
-          const file = await readFileFromEventDir(event.dirHandle, cap.quiltFileName);
-          const canvas = await drawBlobToCanvas(file);
-          entries.push({
-            id: cap.id,
-            label: `#${String(cap.sequenceNumber).padStart(3, '0')}`,
-            canvas,
-            viewCount: cap.viewCount,
-            isIntro: false,
-          });
+        entries.push({
+          id: cap.id,
+          label: `#${String(cap.sequenceNumber).padStart(3, '0')}`,
+          fileName: cap.quiltFileName,
+          viewCount: cap.viewCount,
+          isIntro: false,
+        });
 
-          if (
-            event.includeLogoInLoop &&
-            logoSplashCanvas &&
-            (idx + 1) % Math.max(1, event.logoLoopEveryN || 4) === 0
-          ) {
-            entries.push({
-              id: `logo_bumper_${idx}`,
-              label: '3D Logo',
-              canvas: logoSplashCanvas,
-              viewCount: event.targetFrameCount,
-              isIntro: true,
-            });
-          }
-        } catch {
-          // Skip missing capture quilt
+        if (
+          event.includeLogoInLoop &&
+          (idx + 1) % Math.max(1, event.logoLoopEveryN || 4) === 0
+        ) {
+          entries.push({
+            id: `logo_bumper_${idx}`,
+            label: '3D Logo',
+            isLogoBumper: true,
+            viewCount: event.targetFrameCount,
+            isIntro: true,
+          });
         }
       }
     }
+
     setQueueHydrated(true);
     setLoopQueue(entries);
     setStatusNote((prev) =>
@@ -358,7 +417,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         ? `Ready • ${entries.length} hologram${entries.length === 1 ? '' : 's'} in rotation`
         : 'Ready • Press Spacebar or Capture to begin'
     );
-  }, [event, logoSplashCanvas]);
+  }, [event]);
 
   useEffect(() => {
     hydrateLoopQueue();
@@ -431,7 +490,18 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     };
   }, [event.cameraDeviceId, event.cameraResolution]);
 
-  // Idle slideshow timer + paused standby sync when stage === 'idle'
+  // Idle slideshow index advance timer
+  useEffect(() => {
+    if (stage !== 'idle' || isLoopPaused || !queueHydrated || loopQueue.length <= 1) return;
+
+    const timer = window.setInterval(() => {
+      setActiveLoopIndex((prev) => (prev + 1) % loopQueue.length);
+    }, Math.max(2, event.idleLoopIntervalSec || 10) * 1000);
+
+    return () => window.clearInterval(timer);
+  }, [stage, isLoopPaused, queueHydrated, loopQueue.length, event.idleLoopIntervalSec]);
+
+  // Lazy-load and push ONLY the single active idle Quilt to the 16" display, then free canvas immediately
   useEffect(() => {
     if (stage !== 'idle') return;
 
@@ -445,27 +515,50 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       return;
     }
 
+    let cancelled = false;
     const currentEntry = loopQueue[activeLoopIndex % loopQueue.length];
-    if (currentEntry) {
-      holoplayClient.showQuiltImage(currentEntry.canvas, currentEntry.viewCount, {
-        silent: true,
-      });
-    }
 
-    if (loopQueue.length <= 1) return;
+    (async () => {
+      if (!currentEntry) return;
 
-    const timer = window.setInterval(() => {
-      setActiveLoopIndex((prev) => (prev + 1) % loopQueue.length);
-    }, Math.max(2, event.idleLoopIntervalSec || 10) * 1000);
+      if (currentEntry.isLogoBumper) {
+        if (logoSplashCanvas) {
+          await holoplayClient.showQuiltImage(logoSplashCanvas, currentEntry.viewCount, {
+            silent: true,
+          });
+        }
+        return;
+      }
 
-    return () => window.clearInterval(timer);
+      if (!currentEntry.fileName || !event.dirHandle) return;
+
+      let tempCanvas: HTMLCanvasElement | null = null;
+      try {
+        const file = await readFileFromEventDir(event.dirHandle, currentEntry.fileName);
+        if (cancelled) return;
+        tempCanvas = await drawBlobToCanvas(file);
+        if (cancelled) return;
+        await holoplayClient.showQuiltImage(tempCanvas, currentEntry.viewCount, {
+          silent: true,
+        });
+      } catch {
+        // Skip missing or unreadable Quilt PNG without crashing the loop
+      } finally {
+        releaseCanvas(tempCanvas);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [
     stage,
     isLoopPaused,
     queueHydrated,
     loopQueue,
     activeLoopIndex,
-    event.idleLoopIntervalSec,
+    event.dirHandle,
+    logoSplashCanvas,
     showPausedScreenOnDisplay,
   ]);
 
@@ -478,12 +571,15 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     return () => window.clearInterval(wiggleTimer);
   }, [stage, spotlightWiggleUrls]);
 
-  // Cleanup wiggle object URLs when leaving spotlight
+  // Cleanup wiggle object URLs & spotlight canvas when leaving spotlight
   const clearSpotlightWiggle = useCallback(() => {
     setSpotlightWiggleUrls((prev) => {
       prev.forEach((u) => URL.revokeObjectURL(u));
       return [];
     });
+    wiggleUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+    wiggleUrlsRef.current = [];
+    releaseCanvas(spotlightQuiltCanvasRef.current);
     spotlightQuiltCanvasRef.current = null;
     spotlightFromManualRef.current = false;
     setSpotlightFromManual(false);
@@ -494,16 +590,20 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 
   // Background Blocks upload helper (only sends title & description; never privateNotes)
   const queueBlocksUpload = useCallback(
-    async (captureRecord: EventCaptureRecord, quiltCanvas: HTMLCanvasElement) => {
-      if (!loggedIn || !blocksClient) {
-        await patchCapture(captureRecord.id, {
-          blocksSyncStatus: 'error',
-          blocksError: 'Not logged in to Blocks when captured',
-        });
-        return;
-      }
-
+    async (
+      captureRecord: EventCaptureRecord,
+      quiltCanvas: HTMLCanvasElement,
+      releaseAfterUpload = false
+    ) => {
       try {
+        if (!loggedIn || !blocksClient) {
+          await patchCapture(captureRecord.id, {
+            blocksSyncStatus: 'error',
+            blocksError: 'Not logged in to Blocks when captured',
+          });
+          return;
+        }
+
         await patchCapture(captureRecord.id, {
           blocksSyncStatus: 'uploading',
           blocksError: undefined,
@@ -556,6 +656,10 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
           blocksSyncStatus: 'error',
           blocksError: err instanceof Error ? err.message : 'Blocks upload failed',
         });
+      } finally {
+        if (releaseAfterUpload) {
+          releaseCanvas(quiltCanvas);
+        }
       }
     },
     [blocksClient, loggedIn, event]
@@ -590,9 +694,12 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     if (spotlightRemainingSec <= 0) {
       const doneCapture = spotlightCapture;
       const wasManual = spotlightFromManualRef.current;
-      const quiltToUpload =
-        spotlightQuiltCanvasRef.current ||
-        loopQueue.find((l) => l.id === doneCapture.id)?.canvas;
+      const willUpload = !wasManual && isAutoBlocksUpload && Boolean(spotlightQuiltCanvasRef.current);
+      const quiltToUpload = willUpload ? spotlightQuiltCanvasRef.current : null;
+      if (willUpload) {
+        // Detach so clearSpotlightWiggle doesn't zero it before queueBlocksUpload finishes
+        spotlightQuiltCanvasRef.current = null;
+      }
 
       (async () => {
         const enriched = await commitSpotlightFields(doneCapture);
@@ -601,8 +708,8 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         setStatusNote('Resuming idle rotation...');
         setStage('idle');
         await hydrateLoopQueue();
-        if (!wasManual && isAutoBlocksUpload && quiltToUpload) {
-          queueBlocksUpload(enriched, quiltToUpload);
+        if (quiltToUpload) {
+          queueBlocksUpload(enriched, quiltToUpload, true);
         }
       })();
       return;
@@ -623,7 +730,6 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     hydrateLoopQueue,
     queueBlocksUpload,
     isAutoBlocksUpload,
-    loopQueue,
   ]);
 
   const handleStopCapture = useCallback(() => {
@@ -649,6 +755,16 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     setStatusNote(isLoopPaused ? 'Loop Paused' : 'Capture cancelled');
     toast.info('Capture cancelled');
   }, [isLoopPaused]);
+
+  const handleExitBooth = useCallback(async () => {
+    navigatingToEditorRef.current = false;
+    try {
+      await holoplayClient.clearDisplay({ silent: true });
+    } catch {
+      // Ignore Bridge offline errors on exit
+    }
+    onExit();
+  }, [onExit]);
 
   const triggerCaptureSequence = useCallback(async () => {
     if (stage !== 'idle') return;
@@ -739,13 +855,17 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       }, maxCaptureSec * 1000);
     });
 
+    const recordedDurationSec = Math.max(0.5, (performance.now() - startTimeMs) / 1000);
+
     if (abortedRef.current) {
       return;
     }
 
     playDoneChime();
     setStage('processing');
-    setStatusNote('Stitching light-field Quilt...');
+    setStatusNote(
+      isAutoCaptureMode ? 'Stitching light-field Quilt...' : 'Saving raw capture...'
+    );
 
     if (processingSplashRef.current) {
       holoplayClient.showQuiltImage(processingSplashRef.current, event.targetFrameCount, {
@@ -763,9 +883,41 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 
       await writeBlobToEventDir(event.dirHandle, rawVideoFileName, videoBlob);
 
-      const trimStart = isAutoCaptureMode ? event.trimStartSec : 0;
-      const trimEnd = isAutoCaptureMode ? event.trimEndSec : 0;
       const focusVal = event.lockConvergence ? event.convergenceOffset : 0;
+
+      // Manual Capture Mode: skip throwaway 48-frame pre-stitch to save RAM & jump straight to Trim editor
+      if (!isAutoCaptureMode) {
+        const now = Date.now();
+        const draftRecord: EventCaptureRecord = {
+          id: `cap_${event.id}_${now}`,
+          eventId: event.id,
+          sequenceNumber: seqNum,
+          createdAt: now,
+          updatedAt: now,
+          rawVideoFileName,
+          quiltFileName,
+          durationSec: recordedDurationSec,
+          trimStartSec: 0,
+          trimEndSec: 0,
+          convergenceOffset: focusVal,
+          cropRegion: event.cropRegion,
+          reverseViewOrder: event.reverseViewOrder,
+          viewCount: event.targetFrameCount,
+          aspectRatio: event.aspectRatio,
+          status: 'pending',
+          blocksSyncStatus: 'pending',
+        };
+
+        await saveCapture(draftRecord);
+        await syncGuestbookJsonToEventDir(event);
+        navigatingToEditorRef.current = true;
+        onEditCapture(draftRecord);
+        return;
+      }
+
+      // Auto Capture Mode: extract frames, build Quilt + tiny thumbnail, then immediately free extracted frames
+      const trimStart = event.trimStartSec;
+      const trimEnd = event.trimEndSec;
 
       const { frames: extractedFrames, durationSec } = await extractFramesFromVideoBlob(videoBlob, {
         targetCount: event.targetFrameCount,
@@ -773,21 +925,45 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         trimEndSec: trimEnd,
       });
 
-      const effectiveAspect = getQuiltTileAspect(
-        extractedFrames[0],
-        event.cropRegion,
-        event.aspectRatio
-      );
+      let quiltCanvas: HTMLCanvasElement;
+      let effectiveAspect: number;
+      const wiggleUrls: string[] = [];
 
-      const quiltCanvas = buildQuiltCanvas(extractedFrames, {
-        focus: focusVal,
-        cropRegion: event.cropRegion,
-        reverseOrder: event.reverseViewOrder,
-        targetAspectRatio: event.aspectRatio,
-      });
+      try {
+        effectiveAspect = getQuiltTileAspect(
+          extractedFrames[0],
+          event.cropRegion,
+          event.aspectRatio
+        );
 
-      const quiltBlob = await canvasToPngBlob(quiltCanvas);
-      await writeBlobToEventDir(event.dirHandle, quiltFileName, quiltBlob);
+        quiltCanvas = buildQuiltCanvas(extractedFrames, {
+          focus: focusVal,
+          cropRegion: event.cropRegion,
+          reverseOrder: event.reverseViewOrder,
+          targetAspectRatio: event.aspectRatio,
+        });
+
+        const quiltBlob = await canvasToPngBlob(quiltCanvas);
+        await writeBlobToEventDir(event.dirHandle, quiltFileName, quiltBlob);
+
+        // Save lightweight JPEG poster thumbnail for the filmstrip
+        const midFrame = extractedFrames[Math.floor(extractedFrames.length / 2)];
+        if (midFrame) {
+          const thumbBlob = await createThumbBlobFromCanvas(midFrame);
+          await writeBlobToEventDir(event.dirHandle, getThumbFileName(quiltFileName), thumbBlob);
+        }
+
+        // Build 5-frame in-browser wiggle preview
+        const sampleIndices = [0, 0.25, 0.5, 0.75, 1].map((pct) =>
+          Math.min(extractedFrames.length - 1, Math.floor(pct * (extractedFrames.length - 1)))
+        );
+        for (const idx of sampleIndices) {
+          const b = await canvasToBlob(extractedFrames[idx], 0.85);
+          wiggleUrls.push(URL.createObjectURL(b));
+        }
+      } finally {
+        extractedFrames.forEach(releaseCanvas);
+      }
 
       const now = Date.now();
       const record: EventCaptureRecord = {
@@ -806,33 +982,19 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         reverseViewOrder: event.reverseViewOrder,
         viewCount: extractedFrames.length,
         aspectRatio: effectiveAspect,
-        status: isAutoCaptureMode ? 'active' : 'pending',
+        status: 'active',
         blocksSyncStatus: 'pending',
       };
 
       await saveCapture(record);
       await syncGuestbookJsonToEventDir(event);
 
-      // Manual Capture Mode: jump straight to Review / Re-edit with filmstrip minimized
-      if (!isAutoCaptureMode) {
-        onEditCapture(record);
-        return;
-      }
-
-      // Auto Capture Mode: build 5-frame in-browser wiggle preview & enter Spotlight
-      const sampleIndices = [0, 0.25, 0.5, 0.75, 1].map((pct) =>
-        Math.min(extractedFrames.length - 1, Math.floor(pct * (extractedFrames.length - 1)))
-      );
-      const wiggleUrls: string[] = [];
-      for (const idx of sampleIndices) {
-        const b = await canvasToBlob(extractedFrames[idx], 0.85);
-        wiggleUrls.push(URL.createObjectURL(b));
-      }
-
       resetSpotlightNoteFields();
+      releaseCanvas(spotlightQuiltCanvasRef.current);
       spotlightQuiltCanvasRef.current = quiltCanvas;
       spotlightFromManualRef.current = false;
       setSpotlightFromManual(false);
+      wiggleUrlsRef.current = wiggleUrls;
       setSpotlightWiggleUrls(wiggleUrls);
       setWiggleFrameIdx(0);
       setSpotlightPaused(false);
@@ -892,8 +1054,11 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     if (!spotlightCapture) return;
     const target = spotlightCapture;
     const wasManual = spotlightFromManualRef.current;
-    const quiltToUpload =
-      spotlightQuiltCanvasRef.current || loopQueue.find((l) => l.id === target.id)?.canvas;
+    const willUpload = !wasManual && isAutoBlocksUpload && Boolean(spotlightQuiltCanvasRef.current);
+    const quiltToUpload = willUpload ? spotlightQuiltCanvasRef.current : null;
+    if (willUpload) {
+      spotlightQuiltCanvasRef.current = null;
+    }
 
     const enriched = await commitSpotlightFields(target);
     clearSpotlightWiggle();
@@ -903,8 +1068,8 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     await hydrateLoopQueue();
 
     if (!wasManual) {
-      if (quiltToUpload && isAutoBlocksUpload) {
-        queueBlocksUpload(enriched, quiltToUpload);
+      if (quiltToUpload) {
+        queueBlocksUpload(enriched, quiltToUpload, true);
       } else if (!isAutoBlocksUpload) {
         toast.info(
           `Saved #${String(target.sequenceNumber).padStart(3, '0')} locally (Blocks sync off)`
@@ -921,6 +1086,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     clearSpotlightWiggle();
     setSpotlightCapture(null);
     setStage('idle');
+    navigatingToEditorRef.current = true;
     onEditCapture(enriched);
   };
 
@@ -1102,7 +1268,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
           <button
             type="button"
             className="btn btn-xs btn-ghost shrink-0 whitespace-nowrap px-2"
-            onClick={onExit}
+            onClick={handleExitBooth}
           >
             ← Exit
           </button>
@@ -1337,8 +1503,11 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 
         {/* Center Countdown Overlay */}
         {stage === 'countdown' && (
-          <div className="absolute inset-0 bg-black/50 flex items-center justify-center pointer-events-none">
+          <div className="absolute inset-0 bg-black/50 flex flex-col items-center justify-center gap-2 pointer-events-none">
             <span className="text-8xl font-black text-white drop-shadow-lg">{countdown}</span>
+            <span className="bg-black/70 text-amber-300 text-xs font-semibold px-3 py-1 rounded-full">
+              Check floor mark &amp; Pocket 3 focus
+            </span>
           </div>
         )}
 
@@ -1346,7 +1515,9 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         {stage === 'processing' && (
           <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center gap-3 pointer-events-none">
             <span className="loading loading-spinner loading-lg text-primary" />
-            <p className="m-0 text-white font-bold text-lg">Stitching 48-View Hologram...</p>
+            <p className="m-0 text-white font-bold text-lg">
+              {isAutoCaptureMode ? 'Stitching 48-View Hologram...' : 'Opening Trim Editor...'}
+            </p>
           </div>
         )}
       </div>
@@ -1368,7 +1539,10 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
             <button
               type="button"
               className="btn btn-outline btn-primary"
-              onClick={() => onEditCapture(latestCapture)}
+              onClick={() => {
+                navigatingToEditorRef.current = true;
+                onEditCapture(latestCapture);
+              }}
             >
               ✏️ Edit Last Capture (#{String(latestCapture.sequenceNumber).padStart(3, '0')})
             </button>
