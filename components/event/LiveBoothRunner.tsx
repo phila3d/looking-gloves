@@ -1316,14 +1316,14 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       {/* Spotlight & Wiggle Preview Gate (Auto Mode & Manual Finalized Hold) */}
       {stage === 'spotlight' && spotlightCapture && (
         <div className="p-4 rounded-xl bg-primary/10 border-2 border-primary flex flex-col gap-3">
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="flex flex-col sm:flex-row items-start justify-between gap-4">
             <div className="flex items-center gap-4">
               {spotlightWiggleUrls.length > 0 && (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
                   src={spotlightWiggleUrls[wiggleFrameIdx]}
                   alt="Hologram wiggle preview"
-                  className="w-36 aspect-video object-cover rounded-lg border border-base-300 shadow"
+                  className="m-0 block w-36 aspect-video object-cover rounded-lg border border-base-300 shadow"
                 />
               )}
               <div>
@@ -1361,38 +1361,42 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-start gap-2 shrink-0">
               <button
                 type="button"
-                className="btn btn-sm btn-outline"
+                className="btn btn-sm btn-outline border border-base-content/25"
                 onClick={() => setSpotlightPaused((p) => !p)}
               >
                 {spotlightPaused ? '▶ Resume Timer' : '⏸ Pause'}
               </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-success"
-                onClick={handleSpotlightKeepNow}
-              >
-                {spotlightFromManual
-                  ? '✓ Done (Resume Loop)'
-                  : isAutoBlocksUpload
-                  ? '✓ Keep & Publish'
-                  : '✓ Keep Local'}
-              </button>
+
+              <div className="flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-success w-full"
+                  onClick={handleSpotlightKeepNow}
+                >
+                  {spotlightFromManual
+                    ? '✓ Done (Resume Loop)'
+                    : isAutoBlocksUpload
+                    ? '✓ Keep & Publish'
+                    : '✓ Keep Local'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-error btn-outline border border-error bg-error/10 w-full"
+                  onClick={handleSpotlightDiscard}
+                >
+                  ✕ Discard &amp; Cancel
+                </button>
+              </div>
+
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
                 onClick={handleSpotlightEdit}
               >
                 ✎ Edit
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-error btn-outline"
-                onClick={handleSpotlightDiscard}
-              >
-                ✕ Discard &amp; Cancel
               </button>
             </div>
           </div>
