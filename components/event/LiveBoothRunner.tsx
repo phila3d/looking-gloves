@@ -4,6 +4,7 @@ import React, { FC, useCallback, useEffect, useMemo, useRef, useState } from 're
 import { toast } from 'react-toastify';
 
 import useBlocksAPI from '@/components/blocks/useBlocksAPI';
+import { PrinterConnectButton, PrintSlipButton } from '@/components/event/PrinterControls';
 import { addHologramToPlaylist } from '@/utils/blocksPlaylist';
 import { canvasToBlob, drawBlobToCanvas } from '@/utils/canvas';
 import { COLS } from '@/utils/constant';
@@ -23,6 +24,7 @@ import {
   writeBlobToEventDir,
 } from '@/utils/eventDb';
 import { holoplayClient } from '@/utils/holoplay';
+import { getPhomemoPrinterState, printCanvasToPhomemo } from '@/utils/phomemoPrinter';
 import {
   buildLogoSplashQuilt,
   buildQuiltCanvas,
@@ -31,6 +33,11 @@ import {
   extractFramesFromVideoBlob,
   getQuiltTileAspect,
 } from '@/utils/quiltBuilder';
+import {
+  loadImageFromBlob,
+  renderReceiptCanvas,
+  RenderReceiptOptions,
+} from '@/utils/receiptCanvas';
 
 export interface LiveBoothRunnerProps {
   event: EventConfig;
@@ -588,6 +595,34 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
     resetSpotlightNoteFields();
   }, [resetSpotlightNoteFields]);
 
+  // Build thermal slip render options for the active spotlight capture (in-memory or from disk)
+  const getSpotlightRenderOptions = useCallback(async (): Promise<RenderReceiptOptions | null> => {
+    if (!spotlightCapture) return null;
+
+    let quiltSource: HTMLCanvasElement | HTMLImageElement | null = spotlightQuiltCanvasRef.current;
+    if (!quiltSource && event.dirHandle) {
+      try {
+        const file = await readFileFromEventDir(event.dirHandle, spotlightCapture.quiltFileName);
+        quiltSource = await loadImageFromBlob(file);
+      } catch {
+        quiltSource = null;
+      }
+    }
+
+    return {
+      eventName: event.name,
+      eventPageUrl: event.eventPageUrl,
+      sequenceNumber: spotlightCapture.sequenceNumber,
+      blocksTitleAppend:
+        spotlightTitleAppendRef.current.trim() || spotlightCapture.blocksTitleAppend,
+      blocksPermalink: spotlightCapture.blocksPermalink,
+      quiltSource,
+      viewCount: spotlightCapture.viewCount,
+      quiltCols: COLS,
+      printerConfig: event.printerConfig,
+    };
+  }, [spotlightCapture, event]);
+
   // Background Blocks upload helper (only sends title & description; never privateNotes)
   const queueBlocksUpload = useCallback(
     async (
@@ -650,6 +685,40 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
           blocksError: undefined,
         });
         await syncGuestbookJsonToEventDir(event);
+
+        // Optional Auto-Print to Phomemo M02X as soon as Blocks returns the embed permalink
+        if (event.printerConfig?.autoPrintOnSync && getPhomemoPrinterState().connected) {
+          try {
+            const slipCanvas = renderReceiptCanvas({
+              eventName: event.name,
+              eventPageUrl: event.eventPageUrl,
+              sequenceNumber: captureRecord.sequenceNumber,
+              blocksTitleAppend: captureRecord.blocksTitleAppend,
+              blocksPermalink: created?.permalink,
+              quiltSource: quiltCanvas,
+              viewCount: captureRecord.viewCount,
+              quiltCols: COLS,
+              printerConfig: event.printerConfig,
+            });
+            printCanvasToPhomemo(slipCanvas, {
+              chunkDelayMs: event.printerConfig.bleChunkDelayMs ?? 20,
+            })
+              .then(() => {
+                toast.success(`Auto-printed slip for #${captureRecord.sequenceNumber}!`);
+              })
+              .catch((printErr) => {
+                console.error('Auto-print failed:', printErr);
+                toast.warn(
+                  `Auto-print skipped: ${
+                    printErr instanceof Error ? printErr.message : String(printErr)
+                  }`
+                );
+              })
+              .finally(() => releaseCanvas(slipCanvas));
+          } catch (printBuildErr) {
+            console.error('Failed to render auto-print slip:', printBuildErr);
+          }
+        }
       } catch (err) {
         console.error('Blocks upload error:', err);
         await patchCapture(captureRecord.id, {
@@ -1265,6 +1334,9 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
             </button>
           </div>
 
+          {/* Phomemo M02X Thermal Printer Status Pill */}
+          <PrinterConnectButton className="shrink-0" />
+
           <button
             type="button"
             className="btn btn-xs btn-ghost shrink-0 whitespace-nowrap px-2"
@@ -1327,7 +1399,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
                 />
               )}
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="m-0 text-base font-bold">
                     Spotlight: #{String(spotlightCapture.sequenceNumber).padStart(3, '0')}
                   </h3>
@@ -1358,6 +1430,22 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
                 <p className="m-0 text-xs opacity-80 mt-1">
                   Showing on 16&quot; display. Click <strong>Pause</strong> to hold longer, or type below to pause automatically.
                 </p>
+
+                {/* Instant Thermal Print / Reprint Controls */}
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <PrintSlipButton
+                    getRenderOptions={getSpotlightRenderOptions}
+                    printerConfig={event.printerConfig}
+                    label="🖨️ Print Slip"
+                    compact
+                    showImageOnlyButton
+                  />
+                  {!spotlightCapture.blocksPermalink && (
+                    <span className="text-[11px] opacity-70">
+                      (QR uses event page until Blocks sync finishes)
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 

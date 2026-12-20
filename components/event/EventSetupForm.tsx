@@ -2,6 +2,7 @@ import React, { FC, useEffect, useRef, useState } from 'react';
 import { toast } from 'react-toastify';
 
 import useBlocksAPI from '@/components/blocks/useBlocksAPI';
+import { PrinterConnectButton } from '@/components/event/PrinterControls';
 import { COLS } from '@/utils/constant';
 import {
   CameraResolutionPreset,
@@ -15,6 +16,13 @@ import {
 } from '@/utils/eventDb';
 import { holoplayClient } from '@/utils/holoplay';
 import { buildLogoSplashQuilt } from '@/utils/quiltBuilder';
+import {
+  DEFAULT_EVENT_PRINTER_CONFIG,
+  EventPrinterConfig,
+  SlipPhotoMode,
+  StereoCropAspect,
+  StereoViewOrder,
+} from '@/utils/receiptCanvas';
 
 export interface EventSetupFormProps {
   initialEvent?: EventConfig;
@@ -33,6 +41,14 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
   const [slug, setSlug] = useState(initialEvent?.slug || '');
   const [slugTouched, setSlugTouched] = useState(Boolean(initialEvent?.slug));
 
+  const [eventPageUrl, setEventPageUrl] = useState(
+    initialEvent?.eventPageUrl ||
+      (initialEvent?.slug ? `https://phila3d.com/events/${initialEvent.slug}` : '')
+  );
+  const [eventPageUrlTouched, setEventPageUrlTouched] = useState(
+    Boolean(initialEvent?.eventPageUrl)
+  );
+
   const [dirHandle, setDirHandle] = useState<DirectoryHandleWithPermissions | undefined>(
     initialEvent?.dirHandle
   );
@@ -41,6 +57,12 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
   const [blocksPlaylistId, setBlocksPlaylistId] = useState(
     initialEvent?.blocksPlaylistId || ''
   );
+
+  // Phomemo M02X thermal micro-printer settings
+  const [printerConfig, setPrinterConfig] = useState<EventPrinterConfig>(() => ({
+    ...DEFAULT_EVENT_PRINTER_CONFIG,
+    ...(initialEvent?.printerConfig || {}),
+  }));
 
   // Camera & framing
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -115,6 +137,10 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
   const [saving, setSaving] = useState(false);
   const previewVideoRef = useRef<HTMLVideoElement>(null);
 
+  const updatePrinterConfig = (patch: Partial<EventPrinterConfig>) => {
+    setPrinterConfig((prev) => ({ ...prev, ...patch }));
+  };
+
   // Auto-derive slug from Event Name until manually edited
   useEffect(() => {
     if (!slugTouched) {
@@ -122,13 +148,20 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
     }
   }, [name, slugTouched]);
 
+  // Auto-derive default Event Webpage URL from slug until manually edited
+  useEffect(() => {
+    if (!eventPageUrlTouched) {
+      const cleanSlug = slug.trim();
+      setEventPageUrl(cleanSlug ? `https://phila3d.com/events/${cleanSlug}` : '');
+    }
+  }, [slug, eventPageUrlTouched]);
+
   // Enumerate cameras on mount
   useEffect(() => {
     let active = true;
     (async () => {
       try {
         if (!navigator.mediaDevices?.enumerateDevices) return;
-        // Request minimal permission if labels are blank
         const initialList = await navigator.mediaDevices.enumerateDevices();
         if (initialList.some((d) => d.kind === 'videoinput' && !d.label)) {
           const temp = await navigator.mediaDevices.getUserMedia({ video: true });
@@ -149,6 +182,7 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Live camera preview stream (4K30 or 1080p30 based on preset)
@@ -199,7 +233,9 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
   const handlePickDirectory = async () => {
     try {
       const picker = (window as unknown as {
-        showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<DirectoryHandleWithPermissions>;
+        showDirectoryPicker?: (opts?: {
+          mode?: 'read' | 'readwrite';
+        }) => Promise<DirectoryHandleWithPermissions>;
       }).showDirectoryPicker;
 
       if (!picker) {
@@ -292,9 +328,11 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         ...base,
         name: name.trim(),
         slug: slugifyEventName(slug || name),
+        eventPageUrl: eventPageUrl.trim() || undefined,
         dirHandle,
         dirName,
         blocksPlaylistId: blocksPlaylistId.trim() || undefined,
+        printerConfig,
         cameraDeviceId: cameraDeviceId || undefined,
         cameraResolution,
         videoBitrateMbps,
@@ -329,10 +367,24 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
     }
   };
 
+  const isFullSlipPreset =
+    printerConfig.showHeader &&
+    printerConfig.showCaption &&
+    printerConfig.showQr &&
+    printerConfig.showFooter;
+
+  const isImageOnlyPreset =
+    !printerConfig.showHeader &&
+    !printerConfig.showCaption &&
+    !printerConfig.showQr &&
+    !printerConfig.showFooter;
+
   return (
     <form onSubmit={handleSubmit} className="w-full max-w-4xl flex flex-col gap-6 pb-10">
       <div className="flex items-center justify-between">
-        <h2 className="m-0">{initialEvent ? `Edit Event: ${initialEvent.name}` : 'New Booth Event'}</h2>
+        <h2 className="m-0">
+          {initialEvent ? `Edit Event: ${initialEvent.name}` : 'New Booth Event'}
+        </h2>
         {onCancel && (
           <button type="button" className="btn btn-sm btn-ghost" onClick={onCancel}>
             ← Back to My Events
@@ -342,7 +394,7 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
 
       {/* Section 1: Event Identity & Local Archive Folder */}
       <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-4">
-        <h3 className="m-0 text-base font-bold">1. Event Identity & Local Archive</h3>
+        <h3 className="m-0 text-base font-bold">1. Event Identity &amp; Local Archive</h3>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="form-control">
@@ -409,6 +461,28 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
               onChange={(e) => setBlocksPlaylistId(e.target.value)}
             />
           </div>
+        </div>
+
+        <div className="form-control">
+          <label className="label font-semibold text-xs">
+            Event Webpage URL (QR Code Target on Printed Slips)
+          </label>
+          <input
+            type="url"
+            placeholder="https://phila3d.com/events/2026nondenom"
+            className="input input-bordered input-sm w-full font-mono"
+            value={eventPageUrl}
+            onChange={(e) => {
+              setEventPageUrlTouched(true);
+              setEventPageUrl(e.target.value);
+            }}
+          />
+          <span className="text-[11px] opacity-70 mt-1 font-mono">
+            Printed QR resolves to:{' '}
+            {eventPageUrl.trim()
+              ? `${eventPageUrl.trim().replace(/\/+$/, '')}/?h=<blocks-uuid>`
+              : 'Direct Looking Glass Blocks permalink'}
+          </span>
         </div>
       </div>
 
@@ -778,10 +852,267 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         </div>
       </div>
 
-      {/* Section 5: Pinned Intro Loop Quilts (Event Banner + Legacy Kinect Clips) */}
+      {/* Section 5: Phomemo M02X Thermal Micro-Printer */}
+      <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="m-0 text-base font-bold">
+              5. Phomemo M02X Thermal Micro-Printer (53mm / 48mm Print)
+            </h3>
+            <p className="text-xs opacity-75 m-0">
+              Print instant takeaway slips with side-by-side 3D stereo pairs or single portraits plus a QR code to your event webpage.
+            </p>
+          </div>
+          <PrinterConnectButton />
+        </div>
+
+        {/* Auto-print toggle */}
+        <div className="p-3 bg-base-100 rounded-lg border border-base-300">
+          <label className="cursor-pointer flex items-center justify-between gap-4">
+            <div>
+              <span className="font-semibold text-sm block">
+                Auto-Print Slip When Capture Finalizes &amp; Syncs
+              </span>
+              <span className="text-[11px] opacity-70">
+                Automatically prints once M02X is paired. You can always reprint or print 3D Image-Only cards manually from Spotlight or Review.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle toggle-primary toggle-sm"
+              checked={printerConfig.autoPrintOnSync}
+              onChange={(e) => updatePrinterConfig({ autoPrintOnSync: e.target.checked })}
+            />
+          </label>
+        </div>
+
+        {/* Image & Stereo Layout */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="form-control">
+            <label className="label font-semibold text-xs">Slip Image Mode</label>
+            <select
+              className="select select-bordered select-sm w-full"
+              value={printerConfig.photoMode}
+              onChange={(e) =>
+                updatePrinterConfig({ photoMode: e.target.value as SlipPhotoMode })
+              }
+            >
+              <option value="stereo">Side-by-Side 3D Stereo</option>
+              <option value="single">Single Photo (Center View)</option>
+              <option value="none">No Photo (Compact QR Only)</option>
+            </select>
+          </div>
+
+          {printerConfig.photoMode === 'stereo' && (
+            <>
+              <div className="form-control">
+                <label className="label font-semibold text-xs">Free-View Eye Order</label>
+                <select
+                  className="select select-bordered select-sm w-full"
+                  value={printerConfig.stereoOrder}
+                  onChange={(e) =>
+                    updatePrinterConfig({ stereoOrder: e.target.value as StereoViewOrder })
+                  }
+                >
+                  <option value="parallel">Parallel (L | R) — Best for 48mm</option>
+                  <option value="crosseye">Cross-Eyed (R | L)</option>
+                </select>
+              </div>
+
+              <div className="form-control">
+                <label className="label font-semibold text-xs">Stereo Frame Aspect</label>
+                <select
+                  className="select select-bordered select-sm w-full"
+                  value={printerConfig.stereoCrop}
+                  onChange={(e) =>
+                    updatePrinterConfig({ stereoCrop: e.target.value as StereoCropAspect })
+                  }
+                >
+                  <option value="1:1">1:1 Square (184×184 px/eye)</option>
+                  <option value="4:5">4:5 Portrait (184×230 px/eye)</option>
+                </select>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Stereo separation & photo dither tuning */}
+        {printerConfig.photoMode !== 'none' && (
+          <div className="p-3 bg-base-100 rounded-lg border border-base-300 flex flex-col gap-3">
+            {printerConfig.photoMode === 'stereo' && (
+              <>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-semibold w-44">
+                    Stereo Separation ({printerConfig.stereoSeparationViews} views)
+                  </span>
+                  <input
+                    type="range"
+                    className="range range-xs range-primary flex-1"
+                    min="2"
+                    max="18"
+                    step="1"
+                    value={printerConfig.stereoSeparationViews}
+                    onChange={(e) =>
+                      updatePrinterConfig({
+                        stereoSeparationViews: parseInt(e.target.value, 10) || 8,
+                      })
+                    }
+                  />
+                  <span className="font-mono text-xs w-14 text-right">
+                    {printerConfig.stereoSeparationViews}v
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-6 text-xs">
+                  <label className="cursor-pointer flex items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      className="checkbox checkbox-xs checkbox-primary"
+                      checked={printerConfig.showFusionDots}
+                      onChange={(e) =>
+                        updatePrinterConfig({ showFusionDots: e.target.checked })
+                      }
+                    />
+                    <span>Fusion guide dots (• •)</span>
+                  </label>
+                  <label className="cursor-pointer flex items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      className="checkbox checkbox-xs checkbox-primary"
+                      checked={printerConfig.showStereoLabel}
+                      onChange={(e) =>
+                        updatePrinterConfig({ showStereoLabel: e.target.checked })
+                      }
+                    />
+                    <span>Free-view caption line</span>
+                  </label>
+                </div>
+              </>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold w-24">
+                  Brightness ({printerConfig.brightness >= 0 ? '+' : ''}
+                  {printerConfig.brightness})
+                </span>
+                <input
+                  type="range"
+                  className="range range-xs range-primary flex-1"
+                  min="-60"
+                  max="60"
+                  step="1"
+                  value={printerConfig.brightness}
+                  onChange={(e) =>
+                    updatePrinterConfig({ brightness: parseInt(e.target.value, 10) || 0 })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold w-24">
+                  Contrast ({printerConfig.contrast.toFixed(2)})
+                </span>
+                <input
+                  type="range"
+                  className="range range-xs range-primary flex-1"
+                  min="0.6"
+                  max="2.0"
+                  step="0.05"
+                  value={printerConfig.contrast}
+                  onChange={(e) =>
+                    updatePrinterConfig({ contrast: parseFloat(e.target.value) || 1.2 })
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Modular Slip Elements */}
+        <div className="p-3 bg-base-100 rounded-lg border border-base-300 flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold">Included Slip Elements</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className={`btn btn-xs ${isFullSlipPreset ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() =>
+                  updatePrinterConfig({
+                    showHeader: true,
+                    showCaption: true,
+                    showQr: true,
+                    showFooter: true,
+                    showStereoLabel: true,
+                  })
+                }
+              >
+                Full Event Slip
+              </button>
+              <button
+                type="button"
+                className={`btn btn-xs ${isImageOnlyPreset ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() =>
+                  updatePrinterConfig({
+                    photoMode: printerConfig.photoMode === 'none' ? 'stereo' : printerConfig.photoMode,
+                    showHeader: false,
+                    showCaption: false,
+                    showQr: false,
+                    showFooter: false,
+                    showStereoLabel: false,
+                  })
+                }
+              >
+                Image-Only 3D Card
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-5 text-xs">
+            <label className="cursor-pointer flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-xs checkbox-primary"
+                checked={printerConfig.showHeader}
+                onChange={(e) => updatePrinterConfig({ showHeader: e.target.checked })}
+              />
+              <span>Event Header</span>
+            </label>
+            <label className="cursor-pointer flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-xs checkbox-primary"
+                checked={printerConfig.showCaption}
+                onChange={(e) => updatePrinterConfig({ showCaption: e.target.checked })}
+              />
+              <span>Guest Name &amp; #</span>
+            </label>
+            <label className="cursor-pointer flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-xs checkbox-primary"
+                checked={printerConfig.showQr}
+                onChange={(e) => updatePrinterConfig({ showQr: e.target.checked })}
+              />
+              <span>QR Code</span>
+            </label>
+            <label className="cursor-pointer flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-xs checkbox-primary"
+                checked={printerConfig.showFooter}
+                onChange={(e) => updatePrinterConfig({ showFooter: e.target.checked })}
+              />
+              <span>Scan CTA / phila3d.com</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      {/* Section 6: Pinned Intro Loop Quilts (Event Banner + Legacy Kinect Clips) */}
       <div className="p-5 bg-base-200/70 rounded-xl border border-base-300 flex flex-col gap-3">
         <h3 className="m-0 text-base font-bold">
-          5. Pinned Intro Loop Quilts (Banner &amp; Legacy Kinect)
+          6. Pinned Intro Loop Quilts (Banner &amp; Legacy Kinect)
         </h3>
         <p className="text-xs opacity-75 m-0">
           Reference pre-rendered Quilt PNGs inside your linked archive folder to keep them pinned at the start of the 16&quot; display rotation.

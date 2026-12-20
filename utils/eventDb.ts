@@ -1,5 +1,7 @@
 import { Crop } from 'react-image-crop';
+
 import { COLS } from '@/utils/constant';
+import { DEFAULT_EVENT_PRINTER_CONFIG, EventPrinterConfig } from '@/utils/receiptCanvas';
 
 const DB_NAME = 'looking_gloves_event_db';
 const DB_VERSION = 1;
@@ -34,10 +36,16 @@ export interface EventConfig {
   dirHandle?: DirectoryHandleWithPermissions;
   dirName?: string;
 
+  // Public event webpage URL for QR codes (e.g., "https://phila3d.com/events/2026nondenom")
+  eventPageUrl?: string;
+
   // Looking Glass Blocks playlist target
   blocksPlaylistId?: string;
   blocksPlaylistTitle?: string;
   autoUploadToBlocks?: boolean; // Default true; when false, captures stay local until manually uploaded
+
+  // Phomemo M02X thermal micro-printer settings
+  printerConfig?: EventPrinterConfig;
 
   // Camera & framing calibration
   cameraDeviceId?: string;
@@ -161,13 +169,19 @@ export function createDefaultEventConfig(
     typeof crypto !== 'undefined' && crypto.randomUUID
       ? crypto.randomUUID()
       : `evt_${now}_${Math.random().toString(36).slice(2, 8)}`;
+  const slug = overrides.slug || slugifyEventName(overrides.name);
 
   return {
     id,
-    slug: overrides.slug || slugifyEventName(overrides.name),
+    slug,
     createdAt: now,
     updatedAt: now,
+    eventPageUrl: overrides.eventPageUrl ?? `https://phila3d.com/events/${slug}`,
     autoUploadToBlocks: true,
+    printerConfig: {
+      ...DEFAULT_EVENT_PRINTER_CONFIG,
+      ...(overrides.printerConfig || {}),
+    },
     aspectRatio: 16 / 9,
     targetFrameCount: COLS * 6, // 48 views (8 cols x 6 rows)
     reverseViewOrder: false,
@@ -393,6 +407,7 @@ export async function syncGuestbookJsonToEventDir(event: EventConfig): Promise<v
       eventId: event.id,
       eventName: event.name,
       eventSlug: event.slug,
+      eventPageUrl: event.eventPageUrl || null,
       exportedAt: new Date().toISOString(),
       captures: captures.map((c) => ({
         sequenceNumber: c.sequenceNumber,

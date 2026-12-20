@@ -5,6 +5,7 @@ import { toast } from 'react-toastify';
 
 import useBlocksAPI from '@/components/blocks/useBlocksAPI';
 import { useSequence } from '@/components/editor/useSequence';
+import { PrinterConnectButton, PrintSlipButton } from '@/components/event/PrinterControls';
 import { LightFieldCropEditor } from '@/components/processors/LightFieldCropEditor';
 import { LightFieldFocusEditor } from '@/components/processors/LightFieldFocusEditor';
 import {
@@ -26,12 +27,18 @@ import {
   writeBlobToEventDir,
 } from '@/utils/eventDb';
 import { holoplayClient } from '@/utils/holoplay';
+import { getPhomemoPrinterState, printCanvasToPhomemo } from '@/utils/phomemoPrinter';
 import {
   buildQuiltCanvas,
   buildStatusSplashQuilt,
   canvasToPngBlob,
   getQuiltTileAspect,
 } from '@/utils/quiltBuilder';
+import {
+  loadImageFromBlob,
+  renderReceiptCanvas,
+  RenderReceiptOptions,
+} from '@/utils/receiptCanvas';
 
 export interface EventCaptureReviewProps {
   event: EventConfig;
@@ -247,7 +254,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
         const objectUrl = URL.createObjectURL(thumbBlob);
         thumbUrlsRef.current[item.id] = objectUrl;
-        // Snapshot synchronously so ES5 async loop compilation cannot shift item.id across awaits
         setThumbnails({ ...thumbUrlsRef.current });
       }
     })();
@@ -270,6 +276,42 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
   useEffect(() => {
     setIsPreviewOnDisplay(false);
   }, [focus, cropRegion, reverseOrder]);
+
+  // Build thermal slip render options for any finalized capture on disk
+  const getCaptureRenderOptions = useCallback(
+    async (
+      capture: EventCaptureRecord,
+      titleAppendOverride?: string
+    ): Promise<RenderReceiptOptions | null> => {
+      if (!event.dirHandle) {
+        toast.error('Event folder handle missing.');
+        return null;
+      }
+
+      let quiltSource: HTMLImageElement | null = null;
+      try {
+        const file = await readFileFromEventDir(event.dirHandle, capture.quiltFileName);
+        quiltSource = await loadImageFromBlob(file);
+      } catch {
+        toast.warn('Finalize this draft first to build its Quilt PNG before printing.');
+        return null;
+      }
+
+      return {
+        eventName: event.name,
+        eventPageUrl: event.eventPageUrl,
+        sequenceNumber: capture.sequenceNumber,
+        blocksTitleAppend:
+          titleAppendOverride !== undefined ? titleAppendOverride : capture.blocksTitleAppend,
+        blocksPermalink: capture.blocksPermalink,
+        quiltSource,
+        viewCount: capture.viewCount,
+        quiltCols: COLS,
+        printerConfig: event.printerConfig,
+      };
+    },
+    [event]
+  );
 
   // Load the saved raw video file so Step 1 opens the live VideoFramesExtractor trim preview
   const openCaptureForEdit = useCallback(
@@ -537,7 +579,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         return;
       }
 
-      // reverseOrder is already applied to workingFrames during extraction in VideoFramesExtractor
       quiltCanvas = buildQuiltCanvas(workingFrames, {
         focus,
         cropRegion,
@@ -557,7 +598,7 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
     }
   };
 
-  // Button 2: Finalize, write PNG + tiny thumbnail to disk, persist trim/focus/crop/aspect, push to 16" display & hand off to Spotlight
+  // Button 2: Finalize, write PNG + tiny thumbnail to disk, persist trim/focus/crop/aspect, push to 16" display, optional auto-print & hand off to Spotlight
   const handleFinalizeAndDisplay = async () => {
     if (!selectedCapture || !event.dirHandle) return;
     setSaving(true);
@@ -577,7 +618,6 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         selectedCapture.aspectRatio || event.aspectRatio
       );
 
-      // reverseOrder is already applied to workingFrames during extraction in VideoFramesExtractor
       quiltCanvas = buildQuiltCanvas(workingFrames, {
         focus,
         cropRegion,
@@ -681,13 +721,50 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
       const saved = await patchCapture(selectedCapture.id, updated);
       await syncGuestbookJsonToEventDir(event);
+
+      const finalRecord = saved || { ...selectedCapture, ...updated };
+
+      // Render thermal slip synchronously before finally releases quiltCanvas, then print in background
+      if (event.printerConfig?.autoPrintOnSync && getPhomemoPrinterState().connected) {
+        try {
+          const slipCanvas = renderReceiptCanvas({
+            eventName: event.name,
+            eventPageUrl: event.eventPageUrl,
+            sequenceNumber: finalRecord.sequenceNumber,
+            blocksTitleAppend: finalRecord.blocksTitleAppend,
+            blocksPermalink: finalRecord.blocksPermalink,
+            quiltSource: quiltCanvas,
+            viewCount: finalRecord.viewCount,
+            quiltCols: COLS,
+            printerConfig: event.printerConfig,
+          });
+          printCanvasToPhomemo(slipCanvas, {
+            chunkDelayMs: event.printerConfig.bleChunkDelayMs ?? 20,
+          })
+            .then(() => {
+              toast.success(`Auto-printed slip for #${finalRecord.sequenceNumber}!`);
+            })
+            .catch((printErr) => {
+              console.error('Auto-print failed:', printErr);
+              toast.warn(
+                `Auto-print skipped: ${
+                  printErr instanceof Error ? printErr.message : String(printErr)
+                }`
+              );
+            })
+            .finally(() => releaseCanvas(slipCanvas));
+        } catch (printBuildErr) {
+          console.error('Failed to build auto-print slip:', printBuildErr);
+        }
+      }
+
       toast.success(
         `Finalized #${String(selectedCapture.sequenceNumber).padStart(3, '0')} & pushed to 16" display!`
       );
 
       // Hand off to LiveBoothRunner spotlight hold
       if (onFinalized) {
-        onFinalized(saved || { ...selectedCapture, ...updated });
+        onFinalized(finalRecord);
       } else {
         onBack();
       }
@@ -732,6 +809,8 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <PrinterConnectButton />
+
           {discardedCount > 0 && (
             <button
               type="button"
@@ -873,6 +952,18 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
                     {isOnDisplay ? '16" ×' : '16"'}
                   </button>
                 </div>
+
+                {/* Per-capture Thermal Reprint Row */}
+                {cap.status !== 'pending' && (
+                  <PrintSlipButton
+                    getRenderOptions={() => getCaptureRenderOptions(cap)}
+                    printerConfig={event.printerConfig}
+                    label="🖨️ Print"
+                    compact
+                    showImageOnlyButton
+                    className="w-full justify-between"
+                  />
+                )}
               </div>
             );
           })}
@@ -1018,9 +1109,25 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
               {/* Persistent Bottom Action Bar across all 3 steps */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-base-300">
-                <span className="text-xs opacity-75">
-                  Editing <strong>#{String(selectedCapture.sequenceNumber).padStart(3, '0')}</strong>
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs opacity-75">
+                    Editing <strong>#{String(selectedCapture.sequenceNumber).padStart(3, '0')}</strong>
+                  </span>
+                  {selectedCapture.status !== 'pending' && (
+                    <PrintSlipButton
+                      getRenderOptions={() =>
+                        getCaptureRenderOptions(
+                          selectedCapture,
+                          blocksTitleAppend.trim() || selectedCapture.blocksTitleAppend
+                        )
+                      }
+                      printerConfig={event.printerConfig}
+                      label="🖨️ Reprint"
+                      compact
+                      showImageOnlyButton
+                    />
+                  )}
+                </div>
 
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="cursor-pointer flex items-center gap-2 text-xs font-semibold">
