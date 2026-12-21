@@ -409,6 +409,7 @@ export async function syncGuestbookJsonToEventDir(event: EventConfig): Promise<v
       eventSlug: event.slug,
       eventPageUrl: event.eventPageUrl || null,
       exportedAt: new Date().toISOString(),
+_orientationValues: ['landscape', 'portrait', ''], // "" defaults to landscape
       captures: captures.map((c) => ({
         sequenceNumber: c.sequenceNumber,
         createdAt: new Date(c.createdAt).toISOString(),
