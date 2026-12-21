@@ -1224,26 +1224,38 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
   );
 
   return (
-    <div className="w-full max-w-5xl flex flex-col gap-4 pb-10">
+    <div className="w-full max-w-5xl flex flex-col gap-2.5 pb-4">
       {/* Top Operator Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 bg-base-200/80 px-3 py-2.5 rounded-xl border border-base-300">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="m-0 text-base font-bold truncate">{event.name}</h2>
-            {isLoopPaused && (
-              <span className="badge badge-warning badge-sm font-semibold shrink-0">
-                {pausedBadgeLabel}
-              </span>
-            )}
+      <div className="flex flex-col gap-2 bg-base-200/80 px-3 py-2.5 rounded-xl border border-base-300">
+        {/* Row 1: Full-width Event Name, Status & Exit */}
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="m-0 text-base font-bold leading-snug">{event.name}</h2>
+              {isLoopPaused && (
+                <span className="badge badge-warning badge-sm font-semibold shrink-0">
+                  {pausedBadgeLabel}
+                </span>
+              )}
+            </div>
+            <p className="m-0 text-xs opacity-75">
+              {isLoopPaused ? pausedBadgeLabel : statusNote} • Camera:{' '}
+              {cameraResolution || 'Connecting...'} ({event.videoBitrateMbps || 18} Mbps) •
+              Captures: {captures.length}
+            </p>
           </div>
-          <p className="m-0 text-xs opacity-75 truncate">
-            {isLoopPaused ? pausedBadgeLabel : statusNote} • Camera:{' '}
-            {cameraResolution || 'Connecting...'} ({event.videoBitrateMbps || 18} Mbps) • Captures:{' '}
-            {captures.length}
-          </p>
+
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost shrink-0 whitespace-nowrap px-2"
+            onClick={handleExitBooth}
+          >
+            ← Exit
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        {/* Row 2: Operator Controls */}
+        <div className="flex flex-wrap items-center gap-1.5">
           {/* Capture Mode Group */}
           <div className="flex items-center gap-1.5 bg-base-100 px-2 py-1 rounded-lg border border-base-300 shrink-0">
             <span className="text-[11px] font-semibold uppercase tracking-wide opacity-65 select-none">
@@ -1337,14 +1349,6 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
 
           {/* Phomemo M02X Thermal Printer Status Pill */}
           <PrinterConnectButton className="shrink-0" />
-
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost shrink-0 whitespace-nowrap px-2"
-            onClick={handleExitBooth}
-          >
-            ← Exit
-          </button>
         </div>
       </div>
 
@@ -1550,7 +1554,7 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
       )}
 
       {/* Live Camera Viewport */}
-      <div className="relative w-full aspect-video bg-black rounded-2xl overflow-hidden border border-base-300 shadow-lg">
+      <div className="relative w-full aspect-video max-h-[58vh] bg-black rounded-2xl overflow-hidden border border-base-300 shadow-lg">
         <video
           ref={videoRef}
           muted

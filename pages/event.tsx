@@ -47,8 +47,13 @@ const EventPage: NextPage = () => {
     setViewMode('review');
   };
 
+  const pageSubtitle =
+    viewMode !== 'list' && selectedEvent?.name
+      ? `🎉 Event — ${selectedEvent.name}`
+      : '🎉 Event';
+
   return (
-    <PageContainer favicon="🎉" title="Event Booth" subtitle="🎉 Event">
+    <PageContainer favicon="🎉" title="Event Booth" subtitle={pageSubtitle} compactLayout>
       {viewMode === 'list' && (
         <MyEventsList
           onCreateNew={handleCreateNew}

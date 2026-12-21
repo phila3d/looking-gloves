@@ -17,6 +17,7 @@ export interface PageContainerProps extends HTMLAttributes<HTMLDivElement> {
   title?: string;
   subtitle?: string;
   processors?: SequenceProcessorInfo[];
+  compactLayout?: boolean;
 }
 
 export const PageContainer: FC<PageContainerProps> = ({
@@ -25,6 +26,7 @@ export const PageContainer: FC<PageContainerProps> = ({
   subtitle,
   className,
   processors,
+  compactLayout = false,
   children,
 }) => {
   const router = useRouter();
@@ -34,10 +36,10 @@ export const PageContainer: FC<PageContainerProps> = ({
     <>
       <article
         className={cls(
-          'prose max-w-full min-h-screen overflow-x-hidden p-5',
+          'prose max-w-full min-h-screen overflow-x-hidden',
           'bg-slate-100 dark:bg-slate-800',
-          'flex flex-col', // by default layout vertically
-          'md:flex-row', // in bigger screen layout horizontally
+          'flex flex-col',
+          compactLayout ? 'p-3' : 'p-5 md:flex-row',
           className
         )}
       >
@@ -48,53 +50,70 @@ export const PageContainer: FC<PageContainerProps> = ({
               href={`data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>${favicon}</text></svg>`}
             ></link>
           )}
-          {title && (
-            <title>
-              {`${PRODUCT_NAME_SHORT} - ${title}`}
-            </title>
-          )}
+          {title && <title>{`${PRODUCT_NAME_SHORT} - ${title}`}</title>}
         </Head>
 
-        <div
-          className={cls(
-            'flex flex-col items-center md:items-start w-full md:w-56 shrink-0 md:fixed md:top-5',
-            {
-              '!absolute': isHomePage,
-            }
-          )}
-        >
-          {/* navigation buttons */}
-          <div
-            className={cls(
-              'fixed z-50 top-2 left-2 gap-1',
-              'flex flex-row md:flex-col', // use veritical layout when in small screen
-              { 'md:relative': !isHomePage }
-            )}
-          >
-            {!isHomePage && <HomeBtn />}
-            <LoginToBlocksButton />
-          </div>
+        {compactLayout ? (
+          <>
+            {/* Compact full-width top bar for Event Mode (reclaims left sidebar space) */}
+            <div className="flex flex-wrap items-center gap-2 mb-2 pr-12 w-full">
+              {!isHomePage && <HomeBtn />}
+              <LoginToBlocksButton />
+              {subtitle && (
+                <h1 className="m-0 text-lg sm:text-xl font-bold leading-tight truncate">
+                  {subtitle}
+                </h1>
+              )}
+            </div>
 
-          {/* subtitle */}
-          {subtitle && <h1 className="mt-6 md:hidden">{subtitle}</h1>}
+            <div className="flex flex-col items-center flex-1 min-w-0 w-full">
+              {children || <QuiltImageCreator processors={processors} />}
+            </div>
+          </>
+        ) : (
+          <>
+            <div
+              className={cls(
+                'flex flex-col items-center md:items-start w-full md:w-56 shrink-0 md:fixed md:top-5',
+                {
+                  '!absolute': isHomePage,
+                }
+              )}
+            >
+              {/* navigation buttons */}
+              <div
+                className={cls(
+                  'fixed z-50 top-2 left-2 gap-1',
+                  'flex flex-row md:flex-col', // use vertical layout when in small screen
+                  { 'md:relative': !isHomePage }
+                )}
+              >
+                {!isHomePage && <HomeBtn />}
+                <LoginToBlocksButton />
+              </div>
 
-          {/* steps */}
-          <QuiltImageCreatorSteps processors={processors} />
-          <div className="divider md:hidden" />
-        </div>
+              {/* subtitle */}
+              {subtitle && <h1 className="mt-6 md:hidden">{subtitle}</h1>}
 
-        {/* main app content */}
-        <div
-          className={cls(
-            'flex flex-col items-center md:items-start flex-1 min-w-0 md:ml-60',
-            isHomePage && '!items-center !ml-0'
-          )}
-        >
-          {/* subtitle */}
-          {subtitle && <h1 className="hidden md:block">{subtitle}</h1>}
+              {/* steps */}
+              <QuiltImageCreatorSteps processors={processors} />
+              <div className="divider md:hidden" />
+            </div>
 
-          {children || <QuiltImageCreator processors={processors} />}
-        </div>
+            {/* main app content */}
+            <div
+              className={cls(
+                'flex flex-col items-center md:items-start flex-1 min-w-0 md:ml-60',
+                isHomePage && '!items-center !ml-0'
+              )}
+            >
+              {/* subtitle */}
+              {subtitle && <h1 className="hidden md:block">{subtitle}</h1>}
+
+              {children || <QuiltImageCreator processors={processors} />}
+            </div>
+          </>
+        )}
       </article>
 
       <GithubCorner href="https://github.com/m0o0scar/looking-gloves" target="_blank" size={50} />
