@@ -1,10 +1,35 @@
 import * as HoloPlayCore from 'holoplay-core';
 import { toast } from 'react-toastify';
 
-import { canvasToJpeg } from './canvas';
 import { COLS } from './constant';
 
 const TAG = '[HoloPlay Service]';
+
+/**
+ * Encode a canvas directly to a JPEG Uint8Array without base64/atob/split heap spikes.
+ * @param {HTMLCanvasElement} canvas
+ * @param {number} [quality=0.92]
+ * @returns {Promise<Uint8Array>}
+ */
+const canvasToJpegBytes = (canvas, quality = 0.92) =>
+  new Promise((resolve, reject) => {
+    canvas.toBlob(
+      async (blob) => {
+        if (!blob) {
+          reject(new Error('Failed to encode quilt canvas to JPEG blob'));
+          return;
+        }
+        try {
+          const buffer = await blob.arrayBuffer();
+          resolve(new Uint8Array(buffer));
+        } catch (err) {
+          reject(err);
+        }
+      },
+      'image/jpeg',
+      quality
+    );
+  });
 
 /**
  * @typedef {object} HoloPlayClientOptions
@@ -31,6 +56,7 @@ class HoloPlayClient {
         },
         // error callback
         (error) => {
+          this.#client = null;
           !options?.silent && toast.error('Unable to connect to Looking Glass Bridge');
           console.error(TAG, 'Error callback', error);
           reject(error);
@@ -61,19 +87,13 @@ class HoloPlayClient {
       const frameHeight = quiltInCanvas.height / rows;
       const aspect = frameWidth / frameHeight;
 
-      const imageData = canvasToJpeg(quiltInCanvas).replace(/^data:image\/jpeg;base64,/, '');
-      const binaryData = new Uint8Array(
-        atob(imageData)
-          .split('')
-          .map((c) => c.charCodeAt(0))
-      );
+      const binaryData = await canvasToJpegBytes(quiltInCanvas, 0.92);
 
       const showCmd = new HoloPlayCore.ShowMessage(
         { vx: COLS, vy: rows, vtotal: numberOfFrames, aspect },
         binaryData,
         0
       );
-      // console.log(TAG, 'ShowMessage', showCmd);
       await client.sendMessage(showCmd);
     } catch (error) {
       console.error(TAG, 'error', error);
@@ -88,12 +108,17 @@ class HoloPlayClient {
     const blank = document.createElement('canvas');
     blank.width = COLS * 16;
     blank.height = 6 * 9;
-    const ctx = blank.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, blank.width, blank.height);
+    try {
+      const ctx = blank.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, blank.width, blank.height);
+      }
+      await this.showQuiltImage(blank, COLS * 6, options);
+    } finally {
+      blank.width = 0;
+      blank.height = 0;
     }
-    await this.showQuiltImage(blank, COLS * 6, options);
   };
 }
 
