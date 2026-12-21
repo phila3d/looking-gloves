@@ -22,6 +22,7 @@ export interface EventPrinterConfig {
   brightness: number;
   contrast: number;
   bleChunkDelayMs: number;
+  anchorY: number; // 0 = top, 0.5 = center, 1 = bottom
 }
 
 export const DEFAULT_EVENT_PRINTER_CONFIG: EventPrinterConfig = {
@@ -39,6 +40,7 @@ export const DEFAULT_EVENT_PRINTER_CONFIG: EventPrinterConfig = {
   brightness: 8,
   contrast: 1.2,
   bleChunkDelayMs: 20,
+  anchorY: 0.2,
 };
 
 export interface RenderReceiptOptions {
@@ -132,18 +134,21 @@ function drawCoverCropped(
   dx: number,
   dy: number,
   dw: number,
-  dh: number
+  dh: number,
+  anchorY = 0.5
 ): void {
   let { sx, sy, sw, sh } = srcRect;
   const srcAspect = sw / sh;
   const dstAspect = dw / dh;
+  const clampedAnchorY = Math.max(0, Math.min(1, anchorY));
+
   if (srcAspect > dstAspect) {
     const newSw = sh * dstAspect;
     sx += (sw - newSw) / 2;
     sw = newSw;
   } else {
     const newSh = sw / dstAspect;
-    sy += (sh - newSh) / 2;
+    sy += (sh - newSh) * clampedAnchorY;
     sh = newSh;
   }
   ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
@@ -358,7 +363,7 @@ export function renderReceiptCanvas(options: RenderReceiptOptions): HTMLCanvasEl
 
     for (const panel of panels) {
       const srcRect = getQuiltTileRect(options.quiltSource, panel.viewIdx, cols, rows);
-      drawCoverCropped(ctx, options.quiltSource, srcRect, panel.px, photoY, eyeW, eyeH);
+      drawCoverCropped(ctx, options.quiltSource, srcRect, panel.px, photoY, eyeW, eyeH, cfg.anchorY);
       applyAtkinsonDither(ctx, panel.px, photoY, eyeW, eyeH, cfg.brightness, cfg.contrast);
       ctx.strokeStyle = '#000000';
       ctx.lineWidth = 2;
@@ -379,7 +384,7 @@ export function renderReceiptCanvas(options: RenderReceiptOptions): HTMLCanvasEl
     const px = (PHOMEMO_PRINT_WIDTH - singleW) / 2;
     const centerIdx = Math.floor(viewCount / 2);
     const srcRect = getQuiltTileRect(options.quiltSource, centerIdx, cols, rows);
-    drawCoverCropped(ctx, options.quiltSource, srcRect, px, photoY, singleW, singleH);
+    drawCoverCropped(ctx, options.quiltSource, srcRect, px, photoY, singleW, singleH, cfg.anchorY);
     applyAtkinsonDither(ctx, px, photoY, singleW, singleH, cfg.brightness, cfg.contrast);
     ctx.strokeStyle = '#000000';
     ctx.lineWidth = 2;
