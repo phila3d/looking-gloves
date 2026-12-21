@@ -421,6 +421,9 @@ _orientationValues: ['landscape', 'portrait', ''], // "" defaults to landscape
         blocksPermalink: c.blocksPermalink || null,
         blocksTitleAppend: c.blocksTitleAppend || '',
         blocksDescription: c.blocksDescription || '',
+orientation:
+          (c as EventCaptureRecord & { orientation?: string }).orientation ||
+          (c.aspectRatio && c.aspectRatio < 1 ? 'portrait' : 'landscape'),        
         privateNotes: c.privateNotes || '',
       })),
     };
