@@ -8,6 +8,9 @@ const DB_VERSION = 1;
 const EVENTS_STORE = 'events';
 const CAPTURES_STORE = 'captures';
 
+export const BLOCKS_TITLE_PREFIX_MAX_LEN = 18;
+export const BLOCKS_TITLE_MAX_LEN = 32;
+
 export interface DirectoryHandleWithPermissions extends FileSystemDirectoryHandle {
   queryPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
   requestPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
@@ -42,6 +45,7 @@ export interface EventConfig {
   // Looking Glass Blocks playlist target
   blocksPlaylistId?: string;
   blocksPlaylistTitle?: string;
+  blocksTitlePrefix?: string; // Short prefix for Blocks 32-char title limit (max 18 chars)
   autoUploadToBlocks?: boolean; // Default true; when false, captures stay local until manually uploaded
 
   // Phomemo M02X thermal micro-printer settings
@@ -148,15 +152,24 @@ export function buildCaptureFileNames(
 export function buildBlocksMetadata(
   eventName: string,
   sequenceNumber: number,
-  capture?: Pick<EventCaptureRecord, 'blocksTitleAppend' | 'blocksDescription'>
+  capture?: Pick<EventCaptureRecord, 'blocksTitleAppend' | 'blocksDescription'>,
+  blocksTitlePrefix?: string
 ): { title: string; description: string } {
-  const seqLabel = formatSequenceNumber(sequenceNumber);
-  const baseTitle = `${eventName} #${seqLabel}`;
+  const rawPrefix = blocksTitlePrefix?.trim() || eventName.trim() || 'Event';
+  const prefix = rawPrefix.slice(0, BLOCKS_TITLE_PREFIX_MAX_LEN).trimEnd();
+  const seqLabel = String(Math.max(1, Math.floor(sequenceNumber || 1))).padStart(2, '0');
   const append = capture?.blocksTitleAppend?.trim();
   const desc = capture?.blocksDescription?.trim();
 
+  const fullTitle = append ? `${prefix} ${seqLabel} ${append}` : `${prefix} ${seqLabel}`;
+
+  const title =
+    fullTitle.length > BLOCKS_TITLE_MAX_LEN
+      ? fullTitle.slice(0, BLOCKS_TITLE_MAX_LEN).trimEnd()
+      : fullTitle;
+
   return {
-    title: append ? `${baseTitle} — ${append}` : baseTitle,
+    title,
     description: desc || `Captured at ${eventName}`,
   };
 }
@@ -409,7 +422,7 @@ export async function syncGuestbookJsonToEventDir(event: EventConfig): Promise<v
       eventSlug: event.slug,
       eventPageUrl: event.eventPageUrl || null,
       exportedAt: new Date().toISOString(),
-_orientationValues: ['landscape', 'portrait', ''], // "" defaults to landscape
+      _orientationValues: ['landscape', 'portrait', ''], // "" defaults to landscape
       captures: captures.map((c) => ({
         sequenceNumber: c.sequenceNumber,
         createdAt: new Date(c.createdAt).toISOString(),
@@ -421,9 +434,9 @@ _orientationValues: ['landscape', 'portrait', ''], // "" defaults to landscape
         blocksPermalink: c.blocksPermalink || null,
         blocksTitleAppend: c.blocksTitleAppend || '',
         blocksDescription: c.blocksDescription || '',
-orientation:
+        orientation:
           (c as EventCaptureRecord & { orientation?: string }).orientation ||
-          (c.aspectRatio && c.aspectRatio < 1 ? 'portrait' : 'landscape'),        
+          (c.aspectRatio && c.aspectRatio < 1 ? 'portrait' : 'landscape'),
         privateNotes: c.privateNotes || '',
       })),
     };

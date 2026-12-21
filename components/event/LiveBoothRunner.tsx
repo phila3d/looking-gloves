@@ -654,7 +654,8 @@ export const LiveBoothRunner: FC<LiveBoothRunnerProps> = ({
         const { title, description } = buildBlocksMetadata(
           event.name,
           captureRecord.sequenceNumber,
-          captureRecord
+          captureRecord,
+          event.blocksTitlePrefix
         );
 
         const rows = Math.ceil(captureRecord.viewCount / COLS);

@@ -5,6 +5,7 @@ import useBlocksAPI from '@/components/blocks/useBlocksAPI';
 import { PrinterConnectButton } from '@/components/event/PrinterControls';
 import { COLS } from '@/utils/constant';
 import {
+  BLOCKS_TITLE_PREFIX_MAX_LEN,
   CameraResolutionPreset,
   createDefaultEventConfig,
   DirectoryHandleWithPermissions,
@@ -56,6 +57,9 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
 
   const [blocksPlaylistId, setBlocksPlaylistId] = useState(
     initialEvent?.blocksPlaylistId || ''
+  );
+  const [blocksTitlePrefix, setBlocksTitlePrefix] = useState(
+    initialEvent?.blocksTitlePrefix || ''
   );
 
   // Phomemo M02X thermal micro-printer settings
@@ -332,6 +336,8 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
         dirHandle,
         dirName,
         blocksPlaylistId: blocksPlaylistId.trim() || undefined,
+        blocksTitlePrefix:
+          blocksTitlePrefix.trim().slice(0, BLOCKS_TITLE_PREFIX_MAX_LEN) || undefined,
         printerConfig,
         cameraDeviceId: cameraDeviceId || undefined,
         cameraResolution,
@@ -461,6 +467,32 @@ export const EventSetupForm: FC<EventSetupFormProps> = ({
               onChange={(e) => setBlocksPlaylistId(e.target.value)}
             />
           </div>
+        </div>
+
+        <div className="form-control">
+          <label className="label font-semibold text-xs">
+            <span>Blocks Title Prefix (Max {BLOCKS_TITLE_PREFIX_MAX_LEN} chars)</span>
+            <span className="font-mono opacity-70">
+              {blocksTitlePrefix.length}/{BLOCKS_TITLE_PREFIX_MAX_LEN}
+            </span>
+          </label>
+          <input
+            type="text"
+            maxLength={BLOCKS_TITLE_PREFIX_MAX_LEN}
+            placeholder={(name.trim() || 'Rainbow Haus').slice(0, BLOCKS_TITLE_PREFIX_MAX_LEN)}
+            className="input input-bordered input-sm w-full"
+            value={blocksTitlePrefix}
+            onChange={(e) =>
+              setBlocksTitlePrefix(e.target.value.slice(0, BLOCKS_TITLE_PREFIX_MAX_LEN))
+            }
+          />
+          <span className="text-[11px] opacity-70 mt-1 font-mono">
+            Blocks preview:{' '}
+            {(blocksTitlePrefix.trim() || name.trim() || 'Event')
+              .slice(0, BLOCKS_TITLE_PREFIX_MAX_LEN)
+              .trimEnd()}{' '}
+            01 Jeff
+          </span>
         </div>
 
         <div className="form-control">

@@ -438,7 +438,8 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
       const { title, description } = buildBlocksMetadata(
         event.name,
         capture.sequenceNumber,
-        capture
+        capture,
+        event.blocksTitlePrefix
       );
 
       const rows = Math.ceil(capture.viewCount / COLS);
@@ -688,7 +689,8 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
               {
                 blocksTitleAppend: trimmedTitleAppend,
                 blocksDescription: trimmedDescription,
-              }
+              },
+              event.blocksTitlePrefix
             );
             const rows = Math.ceil(workingFrames.length / COLS);
             const created = await blocksClient.uploadAndCreateQuiltHologram(jpegFile, {
@@ -779,11 +781,16 @@ export const EventCaptureReview: FC<EventCaptureReviewProps> = ({
 
   const titlePreview = useMemo(() => {
     if (!selectedCapture) return '';
-    return buildBlocksMetadata(event.name, selectedCapture.sequenceNumber, {
-      blocksTitleAppend,
-      blocksDescription,
-    }).title;
-  }, [selectedCapture, event.name, blocksTitleAppend, blocksDescription]);
+    return buildBlocksMetadata(
+      event.name,
+      selectedCapture.sequenceNumber,
+      {
+        blocksTitleAppend,
+        blocksDescription,
+      },
+      event.blocksTitlePrefix
+    ).title;
+  }, [selectedCapture, event.name, event.blocksTitlePrefix, blocksTitleAppend, blocksDescription]);
 
   const discardedCount = allCaptures.filter((c) => c.status === 'discarded').length;
 
